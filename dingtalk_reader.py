@@ -14,6 +14,7 @@ from dws_runtime import DwsInvocationError, run_dws_json
 CHINA_TZ = timezone(timedelta(hours=8))
 MGET_BATCH_SIZE = 50
 MAX_THREAD_CONTEXTS_PER_GROUP = 20
+MAX_THREAD_CONTEXT_MESSAGES = 8
 
 
 class DwsReadError(RuntimeError):
@@ -232,6 +233,8 @@ class DingTalkReader:
                 messages,
                 conversation_id=conversation_id,
                 group_name=group_name,
+                start=start,
+                end=end,
             )
         except DwsReadError:
             return {
@@ -346,6 +349,8 @@ class DingTalkReader:
         *,
         conversation_id: str,
         group_name: str,
+        start: datetime,
+        end: datetime,
     ) -> tuple[list[dict[str, Any]], str]:
         source_ids: list[str] = []
         for row in page_rows:
@@ -426,6 +431,50 @@ class DingTalkReader:
                     row["_thread_context_status"] = "partial"
                 thread_rows.append(row)
 
+        thread_messages_by_id: dict[str, dict[str, Any]] = {}
+        for row in [*full_rows, *thread_rows]:
+            normalized = normalize_message(row, group_name=group_name)
+            thread_id = str(normalized.get("thread_id") or "").strip()
+            message_id = normalized["message_id"]
+            if not thread_id or not message_id:
+                continue
+            thread_messages_by_id[message_id] = {
+                "conversation_id": conversation_id,
+                "message_id": message_id,
+                "thread_id": thread_id,
+                "group": group_name,
+                "text": normalized["text"],
+                "create_time": normalized["create_time"],
+                "sender_id": normalized["sender_id"],
+                "sender": normalized["sender"],
+            }
+        for row in thread_rows:
+            normalized = normalize_message(row, group_name=group_name)
+            all_rows[normalized["message_id"]] = row
+
+        def thread_context_for(source: dict[str, Any]) -> tuple[list[dict[str, Any]], bool]:
+            source_thread_id = str(source.get("thread_id") or "").strip()
+            source_message_id = str(source.get("message_id") or "").strip()
+            if not source_thread_id or not source_message_id:
+                return [], False
+            rows = [
+                row for row in thread_messages_by_id.values()
+                if row["thread_id"] == source_thread_id
+                and row["conversation_id"] == conversation_id
+                and row["group"] == group_name
+                and row["message_id"] != source_message_id
+            ]
+            try:
+                source_time = _aware_china(source["create_time"])
+                ordered = sorted(rows, key=lambda row: (_aware_china(row["create_time"]), row["message_id"]))
+            except (KeyError, TypeError, ValueError):
+                return [], bool(rows)
+            before = [row for row in ordered if _aware_china(row["create_time"]) < source_time]
+            after = [row for row in ordered if _aware_china(row["create_time"]) > source_time]
+            tied = any(_aware_china(row["create_time"]) == source_time for row in ordered)
+            incomplete = tied or len(before) + len(after) > MAX_THREAD_CONTEXT_MESSAGES
+            return [*before[-4:], *after[:4]], incomplete
+
         result: list[dict[str, Any]] = []
         seen: set[tuple[str, str]] = set()
         for source_id in source_ids:
@@ -457,7 +506,9 @@ class DingTalkReader:
             event["context_missing_message_ids"] = missing
             event["context_status"] = "partial" if missing else "complete"
             source_thread_id = str(event.get("thread_id") or "").strip()
-            if source_thread_id in failed_threads:
+            thread_context, thread_context_incomplete = thread_context_for(event)
+            event["thread_context_messages"] = thread_context
+            if source_thread_id in failed_threads or thread_context_incomplete:
                 event["thread_context_status"] = "partial"
                 event["thread_context_thread_id"] = source_thread_id
             else:
@@ -469,6 +520,14 @@ class DingTalkReader:
 
         for row in thread_rows:
             event = normalize_message(row, group_name=group_name)
+            try:
+                event_time = _aware_china(event["create_time"])
+            except (KeyError, TypeError, ValueError):
+                # A reply whose timestamp cannot be placed in this scan window
+                # remains available as context but is never promoted to a source.
+                continue
+            if not start <= event_time <= end:
+                continue
             refs = self._reference_ids(row)
             event["related_contexts"] = [
                 {
@@ -485,7 +544,13 @@ class DingTalkReader:
             ]
             event["context_missing_message_ids"] = [ref for ref in refs if ref not in all_rows]
             event["context_status"] = "partial" if event["context_missing_message_ids"] else "complete"
-            event["thread_context_status"] = str(row.get("_thread_context_status") or "complete")
+            thread_context, thread_context_incomplete = thread_context_for(event)
+            event["thread_context_messages"] = thread_context
+            event["thread_context_status"] = (
+                "partial"
+                if row.get("_thread_context_status") == "partial" or thread_context_incomplete
+                else "complete"
+            )
             source_key = (conversation_id, event["message_id"])
             if source_key not in seen:
                 result.append(event)

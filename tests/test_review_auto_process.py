@@ -438,6 +438,110 @@ class ReviewAutomationTests(unittest.TestCase):
                          'complete')
         task_readback.assert_called_once_with(self.conn, 'batch_12345678', 1, 'profile', 'task-701')
 
+    def test_worker_closes_applied_batches_by_reading_tasks_without_recreating(self):
+        first_batch = 'batch_12345678'
+        second_batch = 'batch_87654321'
+        self.conn.execute('DELETE FROM reply')
+        self.conn.execute('DELETE FROM reply_candidate')
+        self.conn.execute('DELETE FROM review_auto_enabled')
+        self.conn.execute('DELETE FROM item')
+        self.conn.execute('DELETE FROM batch')
+        first_reply = owner_reply('创建待办提醒我，标注测试用')
+        register_batch(self.conn, first_batch, 'conversation', 'owner', 'prompt',
+                       '2026-11-04 10:00:00', {1: ['701']}, enable_automation=True)
+        self.assertEqual(poll_batch(self.conn, first_batch,
+                                    full_history([first_reply])), 'recorded')
+        second_reply = {'messageId': 'answer-two', 'conversationId': 'conversation-two',
+                        'senderId': 'owner', 'createTime': '2026-11-04 11:01:00',
+                        'text': '1.创建待办,2.忽略,3.创建待办'}
+        register_batch(self.conn, second_batch, 'conversation-two', 'owner', 'prompt-two',
+                       '2026-11-04 11:00:00',
+                       {1: ['702'], 2: ['703'], 3: ['704']}, enable_automation=True)
+        self.assertEqual(poll_batch(self.conn, second_batch,
+                                    full_history([second_reply])), 'recorded')
+        self.conn.executemany(
+            'INSERT INTO resolution '
+            '(batch_id,ordinal,action_id,decision,reply_message_id,request_json,status,external_task_id) '
+            'VALUES (?,?,?,?,?,?,?,?)',
+            [
+                (first_batch, 1, '701', 'create', 'answer',
+                 json.dumps({'title': 'title zero', 'executor_user_id': 'owner-user',
+                             'contact_identity': {'name': 'Owner'}}), 'applied', 'task-701'),
+                (second_batch, 1, '702', 'create', 'answer-two',
+                 json.dumps({'title': 'title one', 'executor_user_id': 'owner-user',
+                             'contact_identity': {'name': 'Owner'}}), 'applied', 'task-702'),
+                (second_batch, 2, '703', 'ignore', 'answer-two', '{}', 'applied', None),
+                (second_batch, 3, '704', 'create', 'answer-two',
+                 json.dumps({'title': 'title two', 'executor_user_id': 'owner-user',
+                             'contact_identity': {'name': 'Owner'}}), 'applied', 'task-703'),
+            ],
+        )
+
+        histories = {'2026-11-04 10:00:00': [first_reply],
+                     '2026-11-04 11:00:00': [second_reply]}
+        decisions = {first_batch: {1: 'create'},
+                     second_batch: {1: 'create', 2: 'ignore', 3: 'create'}}
+        handoff_reads = {}
+
+        def read_handoff(_conn, batch_id, _profile, _bot):
+            handoff_reads[batch_id] = handoff_reads.get(batch_id, 0) + 1
+            final_read = handoff_reads[batch_id] == 2
+            items = []
+            for ordinal, decision in decisions[batch_id].items():
+                state = ('resolved_ignore' if decision == 'ignore' else 'resolved_task')
+                items.append({'ordinal': ordinal, 'user_decision': decision,
+                              'handoff_state': state if final_read else 'ready_for_existing_worker_review',
+                              'sources': [], 'canonical_sources': []})
+            return {'batch': batch_id,
+                    'reply_message_id': 'answer' if batch_id == first_batch else 'answer-two',
+                    'items': items, 'writes_performed': 0}
+
+        notices = []
+
+        def send_once(_conn, batch_id, kind, *_args):
+            notices.append((batch_id, kind))
+            return 'delivered'
+
+        with patch.object(automation, '_verified_send_context',
+                          return_value=('owner-user', 'cifra-robot')), \
+             patch.object(automation, '_read_history',
+                          side_effect=lambda _bot, _profile, prompt_time: histories[prompt_time]), \
+             patch.object(automation, '_send_once', side_effect=send_once), \
+             patch.object(automation, 'validate_owner', return_value='owner-user'), \
+             patch('review_handoff.verified_handoff', side_effect=read_handoff), \
+             patch('dws_adapter.DwsClient') as dws_client, \
+             patch('dws_adapter.verify_todo', return_value=[]) as verify_todo, \
+             patch('review_resolve_create.resolve') as create_resolver, \
+             patch('review_resolve_ignore.resolve') as ignore_resolver, \
+             patch.object(automation, 'read_dws', side_effect=AssertionError('unexpected DWS call')) as dws_cli:
+            dws_client.return_value.get_todo.side_effect = lambda task_id: {'taskId': task_id}
+            result = review_inbox_worker.run(self.conn, 'profile', 'bot', 'app', 'lock')
+
+        self.assertEqual(result['status'], 'complete',
+                         [(batch.get('status'), batch.get('reason'), batch.get('poll_status'))
+                          for batch in result.get('batches', [])])
+        self.assertEqual(notices, [
+            (first_batch, 'ack'), (first_batch, 'complete'),
+            (second_batch, 'ack'), (second_batch, 'complete'),
+        ])
+        self.assertCountEqual(
+            [call.args[0] for call in dws_client.return_value.get_todo.call_args_list],
+            ['task-701', 'task-702', 'task-703'],
+        )
+        self.assertEqual(dws_client.call_count, 3)
+        self.assertEqual(verify_todo.call_count, 3)
+        dws_client.return_value.create_todo.assert_not_called()
+        create_resolver.assert_not_called()
+        ignore_resolver.assert_not_called()
+        dws_cli.assert_not_called()
+        self.assertEqual(
+            self.conn.execute('SELECT COUNT(*) FROM review_auto_terminal').fetchone()[0], 2,
+        )
+        self.assertEqual(
+            {row[0] for row in self.conn.execute('SELECT status FROM review_auto_terminal')},
+            {'complete'},
+        )
+
     def test_create_plan_must_match_ordinal_action_and_reply(self):
         plan = {'owner_confirmed': True, 'batch_id': 'batch_12345678', 'ordinal': 2,
                 'action_id': '701', 'reply_message_id': 'answer', 'title': 'title',

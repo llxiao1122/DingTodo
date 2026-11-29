@@ -10,7 +10,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import review_auto_schedule as scheduler
-from review_inbox import connect, prepare_dispatch, register_batch
+from review_inbox import connect, poll_batch, prepare_dispatch, register_batch
 
 
 TODAY = date(2026, 11, 5)
@@ -80,6 +80,44 @@ class ReviewAutoScheduleTests(unittest.TestCase):
             batch_id_factory=options.pop('batch_id_factory', lambda: 'auto_batch_0001'),
             **options,
         )
+
+    def seed_applied_legacy_pair(self) -> tuple[str, str]:
+        first_batch, second_batch = 'legacy_batch_0001', 'legacy_batch_0002'
+        self.conn.executescript('''
+            CREATE TABLE review_auto_enabled (batch_id TEXT PRIMARY KEY, enabled_at TEXT NOT NULL);
+            CREATE TABLE review_auto_terminal (batch_id TEXT PRIMARY KEY, status TEXT NOT NULL);
+            CREATE TABLE review_auto_notice (
+              batch_id TEXT NOT NULL, kind TEXT NOT NULL, status TEXT NOT NULL
+            );
+        ''')
+        first_reply = {'messageId': 'legacy_reply_one', 'conversationId': 'owner-conversation',
+                       'senderId': 'owner', 'createTime': '2026-11-03 09:01:00',
+                       'text': '创建待办提醒我'}
+        second_reply = {'messageId': 'legacy_reply_two', 'conversationId': 'owner-conversation',
+                        'senderId': 'owner', 'createTime': '2026-11-03 10:01:00',
+                        'text': '1.创建待办,2.忽略,3.创建待办'}
+        register_batch(self.conn, first_batch, 'owner-conversation', 'owner',
+                       'legacy_prompt_one', '2026-11-03 09:00:00', {1: ['90']})
+        poll_batch(self.conn, first_batch, full_history([first_reply]))
+        register_batch(self.conn, second_batch, 'owner-conversation', 'owner',
+                       'legacy_prompt_two', '2026-11-03 10:00:00',
+                       {1: ['91'], 2: ['92'], 3: ['93', '94']})
+        poll_batch(self.conn, second_batch, full_history([second_reply]))
+        self.conn.executemany(
+            'INSERT INTO resolution '
+            '(batch_id,ordinal,action_id,decision,reply_message_id,request_json,status,external_task_id) '
+            'VALUES (?,?,?,?,?,?,?,?)',
+            [
+                (first_batch, 1, '90', 'create', 'legacy_reply_one', '{"title":"old"}',
+                 'applied', 'task-90'),
+                (second_batch, 1, '91', 'create', 'legacy_reply_two', '{"title":"old"}',
+                 'applied', 'task-91'),
+                (second_batch, 2, '92', 'ignore', 'legacy_reply_two', '{}', 'applied', None),
+                (second_batch, 3, '93', 'create', 'legacy_reply_two', '{"title":"old"}',
+                 'applied', 'task-93'),
+            ],
+        )
+        return first_batch, second_batch
 
     def test_queues_only_new_complete_reviews_and_freezes_the_bound_source(self):
         old = action('1', updated_at='2026-11-04 08:59:59')
@@ -409,14 +447,99 @@ class ReviewAutoScheduleTests(unittest.TestCase):
         self.assertEqual(sends, ['auto_batch_0001'])
         self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM batch').fetchone()[0], 0)
 
-    def test_open_or_unfinished_enabled_batch_blocks_dispatch_but_old_manual_answer_does_not(self):
+    def test_unmanaged_answered_batch_stops_scheduler_for_reconciliation(self):
         gateway = FakeGateway({date(2026, 11, 4): [action('1', updated_at='2026-11-04 10:00:00')]})
         register_batch(self.conn, 'manual_batch_1', 'owner-conversation', 'owner', 'old-prompt',
                        '2026-11-04 09:01:00', {1: ['99']})
         self.conn.execute("UPDATE batch SET state='answered' WHERE id='manual_batch_1'")
 
-        self.assertEqual(self.tick(gateway)['status'], 'queued')
+        result = self.tick(gateway)
 
+        self.assertEqual(result['status'], 'unmanaged_batch_pending')
+        self.assertEqual(gateway.list_calls, [])
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM dispatch').fetchone()[0], 0)
+
+    def test_fully_applied_legacy_pair_is_labeled_and_does_not_block_new_review(self):
+        first_batch, second_batch = self.seed_applied_legacy_pair()
+        gateway = FakeGateway({TODAY: [action('1')]})
+        advanced: list[str] = []
+
+        result = self.tick(gateway, batch_id_factory=lambda: 'auto_batch_0002',
+                           advance_batch=lambda batch: advanced.append(batch))
+
+        self.assertEqual(result, {'status': 'queued', 'batch': 'auto_batch_0002',
+                                  'needs_manual_reconciliation': 2})
+        self.assertIn(TODAY, gateway.list_calls)
+        self.assertEqual(advanced, [])
+        self.assertEqual(
+            self.conn.execute("SELECT state FROM batch WHERE id IN (?,?) ORDER BY id",
+                              (first_batch, second_batch)).fetchall(),
+            [('answered',), ('answered',)],
+        )
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM review_auto_terminal').fetchone()[0], 0)
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM review_auto_enabled').fetchone()[0], 0)
+        self.assertEqual(self.conn.execute('SELECT COUNT(*) FROM review_auto_notice').fetchone()[0], 0)
+        self.assertEqual(self.conn.execute(
+            'SELECT COUNT(*) FROM resolution WHERE status=\'applied\'',
+        ).fetchone()[0], 4)
+
+    def test_legacy_pair_with_unapplied_resolution_still_blocks_scheduler(self):
+        self.seed_applied_legacy_pair()
+        self.conn.execute("UPDATE resolution SET status='applying' WHERE action_id='91'")
+        gateway = FakeGateway({TODAY: [action('1')]})
+
+        result = self.tick(gateway)
+
+        self.assertEqual(result['status'], 'unmanaged_batch_pending')
+        self.assertEqual(gateway.list_calls, [])
+
+    def test_unmanaged_open_batch_stops_without_advancing_or_sending(self):
+        gateway = FakeGateway({date(2026, 11, 4): [action('1', updated_at='2026-11-04 10:00:00')]})
+        register_batch(self.conn, 'manual_batch_1', 'owner-conversation', 'owner', 'old-prompt',
+                       '2026-11-04 09:01:00', {1: ['99']})
+        called: list[str] = []
+
+        result = self.tick(gateway, advance_batch=lambda batch: called.append(batch))
+
+        self.assertEqual(result['status'], 'unmanaged_batch_pending')
+        self.assertEqual(called, [])
+        self.assertEqual(gateway.list_calls, [])
+
+    def test_pre_enabled_automated_batch_stops_for_reconciliation(self):
+        gateway = FakeGateway({date(2026, 11, 4): [action('1', updated_at='2026-11-04 10:00:00')]})
+        register_batch(self.conn, 'old_auto_batch_1', 'owner-conversation', 'owner', 'old-prompt',
+                       '2026-11-04 08:59:00', {1: ['99']}, enable_automation=True)
+        self.conn.execute("INSERT INTO review_auto_scheduled_dispatch VALUES (?,?)",
+                          ('old_auto_batch_1', '2026-11-04 08:58:00'))
+        self.conn.execute("UPDATE batch SET state='answered' WHERE id='old_auto_batch_1'")
+
+        result = self.tick(gateway)
+
+        self.assertEqual(result['status'], 'unmanaged_batch_pending')
+        self.assertEqual(gateway.list_calls, [])
+        self.assertEqual(self.conn.execute('SELECT state FROM batch '
+                                           'WHERE id=?', ('old_auto_batch_1',)).fetchone(),
+                         ('answered',))
+
+    def test_terminal_historical_batch_does_not_block_new_reviews(self):
+        gateway = FakeGateway({date(2026, 11, 4): [action('1', updated_at='2026-11-04 10:00:00')]})
+        register_batch(self.conn, 'historical_batch_1', 'owner-conversation', 'owner', 'old-prompt',
+                       '2026-11-04 08:59:00', {1: ['99']}, enable_automation=True)
+        self.conn.execute("UPDATE batch SET state='answered' WHERE id='historical_batch_1'")
+        self.conn.execute('CREATE TABLE review_auto_terminal '
+                          '(batch_id TEXT PRIMARY KEY,status TEXT NOT NULL)')
+        self.conn.execute("INSERT INTO review_auto_terminal VALUES ('historical_batch_1','all_ignored')")
+
+        result = self.tick(gateway)
+
+        self.assertEqual(result['status'], 'queued')
+        self.assertEqual(self.conn.execute(
+            "SELECT status FROM review_auto_terminal WHERE batch_id='historical_batch_1'",
+        ).fetchone(), ('all_ignored',))
+
+    def test_current_scheduler_answered_batch_still_blocks_new_dispatch(self):
+        gateway = FakeGateway({date(2026, 11, 4): [action('1', updated_at='2026-11-04 10:00:00')]})
+        self.tick(gateway, now=datetime(2026, 11, 5, 10, 0, 0))
         self.conn.execute("UPDATE dispatch SET status='delivered'")
         register_batch(self.conn, 'auto_batch_0001', 'owner-conversation', 'owner', 'prompt-1',
                        '2026-11-05 10:01:00', {1: ['1']}, enable_automation=True)

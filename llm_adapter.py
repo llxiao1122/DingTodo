@@ -16,7 +16,7 @@ import threading
 import time
 import urllib.request
 import urllib.error
-from typing import Any, Sequence
+from typing import Any, Mapping, Sequence
 
 from dws_skill_context import DwsSkillContextError, load_dws_skill_context
 
@@ -32,6 +32,7 @@ SEMANTIC_INTENTS = frozenset(
         "uncertain",
     }
 )
+DEEPSEEK_API_KEY_ENV = "DINGTODO_DEEPSEEK_API_KEY"
 ALLOWED_RESULT_FIELDS = frozenset({"semantic_intent", "title", "due_date"})
 _REDACTION_CATEGORIES = ("resource_ids", "phone_numbers", "person_mentions", "embedded_ids")
 _REDACTION_SCOPES = ("message", "business_candidates", "total")
@@ -524,8 +525,8 @@ def validate_semantic_fallback_result(
         or not spans
         or any(
             not isinstance(span, str)
-            or not span
-            or not any(span in source for source in safe_context.evidence_sources)
+            or not span.strip()
+            or span not in safe_context.source_text
             for span in spans
         )
     ):
@@ -535,6 +536,27 @@ def validate_semantic_fallback_result(
 
 class SemanticFallbackResolver(HermesCodexLlmResolver):
     """Strict semantic-only fallback sharing Hermes agent lifecycle and lock."""
+
+    def _resolve_semantic_payload(self, context, instruction: str) -> dict[str, Any]:
+        with self._lock:
+            agent = self._get_agent()
+            try:
+                result = agent.run_conversation(
+                    context.serialized,
+                    system_message=instruction,
+                    conversation_history=[],
+                )
+            except Exception as exc:
+                raise LlmError("codex_runtime_failed:" + type(exc).__name__) from None
+        if not isinstance(result, dict) or result.get("completed") is not True or result.get("failed") is True:
+            raise LlmError("codex_runtime_incomplete")
+        try:
+            value = json.loads(result.get("final_response", ""))
+        except (TypeError, json.JSONDecodeError):
+            raise LlmError("codex_returned_non_json") from None
+        if not isinstance(value, dict):
+            raise LlmError("codex_returned_non_object")
+        return value
 
     def resolve_context(
         self,
@@ -577,22 +599,7 @@ class SemanticFallbackResolver(HermesCodexLlmResolver):
             or _has_opaque_provider_reference(full_request)
         ):
             raise LlmError("semantic_fallback_redaction_incomplete")
-        with self._lock:
-            agent = self._get_agent()
-            try:
-                result = agent.run_conversation(
-                    context.serialized,
-                    system_message=instruction,
-                    conversation_history=[],
-                )
-            except Exception as exc:
-                raise LlmError("codex_runtime_failed:" + type(exc).__name__) from None
-        if not isinstance(result, dict) or result.get("completed") is not True or result.get("failed") is True:
-            raise LlmError("codex_runtime_incomplete")
-        try:
-            value = json.loads(result.get("final_response", ""))
-        except (TypeError, json.JSONDecodeError):
-            raise LlmError("codex_returned_non_json") from None
+        value = self._resolve_semantic_payload(context, instruction)
         return validate_semantic_fallback_result(
             value,
             message,
@@ -602,6 +609,163 @@ class SemanticFallbackResolver(HermesCodexLlmResolver):
             max_source_chars=self.max_source_chars,
             context=context,
         )
+
+
+OPENAI_SERVICE_ACCOUNT_API_KEY_ENV = "DINGTODO_OPENAI_SERVICE_ACCOUNT_API_KEY"
+OPENAI_RESPONSES_ENDPOINT = "https://api.openai.com/v1/responses"
+MAX_OPENAI_RESPONSE_BYTES = 65536
+
+
+class DirectOpenAIResponsesSemanticFallbackResolver:
+    """Direct Responses provider sharing the validated semantic fallback contract."""
+
+    _with_dws_skill_context = HermesCodexLlmResolver._with_dws_skill_context
+    resolve_context = SemanticFallbackResolver.resolve_context
+    model = HermesCodexLlmResolver.model
+
+    def __init__(self, *, api_key: str | None = None, timeout: float = 45,
+                 max_source_chars: int = 4000,
+                 dws_skills_root: str | Path | None = None):
+        resolved_api_key = api_key
+        if resolved_api_key is None:
+            resolved_api_key = os.environ.get(OPENAI_SERVICE_ACCOUNT_API_KEY_ENV, "")
+        if not isinstance(resolved_api_key, str) or not resolved_api_key.strip():
+            raise ValueError("openai_service_account_api_key_unavailable")
+        self.timeout = min(max(float(timeout), 1.0), 60.0)
+        self.max_source_chars = min(max(int(max_source_chars), 1), 8000)
+        self.dws_skills_root = dws_skills_root
+        self.api_key = resolved_api_key.strip()
+
+    def _post_responses(self, payload: dict[str, Any]) -> dict[str, Any]:
+        request = urllib.request.Request(
+            OPENAI_RESPONSES_ENDPOINT,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={
+                "Authorization": "Bearer " + self.api_key,
+                "Content-Type": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(request, timeout=self.timeout) as response:
+                body = response.read(MAX_OPENAI_RESPONSE_BYTES + 1)
+        except urllib.error.HTTPError as exc:
+            raise LlmError("openai_responses_http_error:" + str(exc.code)) from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise LlmError("openai_responses_transport_failed:" + type(exc).__name__) from None
+        if len(body) > MAX_OPENAI_RESPONSE_BYTES:
+            raise LlmError("openai_responses_body_too_large")
+        try:
+            result = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise LlmError("openai_responses_invalid_json") from None
+        if not isinstance(result, dict):
+            raise LlmError("openai_responses_response_shape_invalid")
+        return result
+
+    def _resolve_semantic_payload(self, context, instruction: str) -> dict[str, Any]:
+        response = self._post_responses({
+            "model": self.model,
+            "instructions": instruction,
+            "input": context.serialized,
+            "reasoning": {"effort": "max"},
+            "text": {"format": {"type": "json_object"}},
+            "max_output_tokens": 800,
+            "store": False,
+        })
+        if response.get("status") != "completed":
+            raise LlmError("openai_responses_incomplete")
+        output = response.get("output")
+        if not isinstance(output, list):
+            raise LlmError("openai_responses_output_shape_invalid")
+        text_parts = [
+            part.get("text")
+            for item in output
+            if isinstance(item, dict) and item.get("type") == "message"
+            and item.get("role") == "assistant"
+            and isinstance(item.get("content"), list)
+            for part in item["content"]
+            if isinstance(part, dict) and part.get("type") == "output_text"
+            and isinstance(part.get("text"), str)
+        ]
+        if len(text_parts) != 1:
+            raise LlmError("openai_responses_output_shape_invalid")
+        try:
+            value = json.loads(text_parts[0])
+        except json.JSONDecodeError:
+            raise LlmError("openai_responses_output_invalid_json") from None
+        if not isinstance(value, dict):
+            raise LlmError("openai_responses_output_object_required")
+        return value
+
+
+class DeepSeekSemanticFallbackResolver(DeepSeekLlmResolver):
+    """Single-request DeepSeek semantic fallback using the shared validator."""
+
+    _with_dws_skill_context = HermesCodexLlmResolver._with_dws_skill_context
+    resolve_context = SemanticFallbackResolver.resolve_context
+
+    def __init__(self, api_key: str | None = None, *, timeout: float = 20,
+                 max_source_chars: int = 4000,
+                 dws_skills_root: str | Path | None = None, transport=None):
+        super().__init__(
+            api_key,
+            timeout=timeout,
+            retries=0,
+            max_source_chars=max_source_chars,
+            transport=transport,
+        )
+        self.dws_skills_root = dws_skills_root
+
+    def _resolve_semantic_payload(self, context, instruction: str) -> dict[str, Any]:
+        payload = {
+            "model": "deepseek-flash",
+            "temperature": 0,
+            "response_format": {"type": "json_object"},
+            "messages": [
+                {"role": "system", "content": instruction},
+                {"role": "user", "content": context.serialized},
+            ],
+        }
+        try:
+            response = self._post(payload)
+        except urllib.error.HTTPError as exc:
+            raise LlmError("deepseek_http_error:" + str(exc.code)) from None
+        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            raise LlmError("deepseek_transport_failed:" + type(exc).__name__) from None
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            raise LlmError("deepseek_invalid_response_shape") from None
+        try:
+            content = response["choices"][0]["message"]["content"]
+            if not isinstance(content, str) or len(content) > 65_536:
+                raise LlmError("deepseek_invalid_response_shape")
+            value = json.loads(content)
+        except LlmError:
+            raise
+        except (KeyError, IndexError, TypeError, json.JSONDecodeError):
+            raise LlmError("deepseek_invalid_response_shape") from None
+        if not isinstance(value, dict):
+            raise LlmError("deepseek_invalid_response_shape")
+        return value
+
+def build_semantic_fallback_resolver(
+    *, environ: Mapping[str, str] | None = None,
+    timeout: float = 45,
+    max_source_chars: int = 4000,
+    dws_skills_root: str | Path | None = None,
+) -> DeepSeekSemanticFallbackResolver | None:
+    """Use only the configured DeepSeek fallback; no key keeps REVIEW local."""
+    environment = os.environ if environ is None else environ
+    api_key = environment.get(DEEPSEEK_API_KEY_ENV, "")
+    if not isinstance(api_key, str) or not api_key.strip():
+        return None
+    return DeepSeekSemanticFallbackResolver(
+        api_key=api_key,
+        timeout=timeout,
+        max_source_chars=max_source_chars,
+        dws_skills_root=dws_skills_root,
+    )
+
 
 
 class TitleFieldResolver(HermesCodexLlmResolver):

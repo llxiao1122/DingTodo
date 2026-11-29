@@ -264,6 +264,30 @@ class RoutingTests(unittest.TestCase):
         self.assertEqual(result["decision"], "IGNORE")
         self.assertEqual(result["reason"], "completion_report")
 
+    def test_completion_with_explicit_future_followup_is_not_auto_ignored(self):
+        result = plan_message(
+            message("已完成盘点，后续还要更新台账。"),
+            CONFIG,
+            SELF,
+            run_date=date(2026, 9, 22),
+            mode="test",
+        )
+
+        self.assertEqual(result["decision"], "REVIEW")
+        self.assertEqual(result["reason"], "completion_report_with_followup")
+
+    def test_completed_meeting_notice_with_preparation_remains_review(self):
+        result = plan_message(
+            message("已完成会议通知，明天前准备会前材料。"),
+            CONFIG,
+            SELF,
+            run_date=date(2026, 9, 22),
+            mode="test",
+        )
+
+        self.assertEqual(result["decision"], "REVIEW")
+        self.assertEqual(result["reason"], "completion_report_with_followup")
+
     def test_name_and_workgroup_reference_assigns_current_user(self):
         result = plan_message(
             message("李林骁负责跟进铁炉西工班这项工作"),

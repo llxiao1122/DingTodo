@@ -1,4 +1,4 @@
-"""Load the minimal official DWS skill contracts used by model fallbacks."""
+"""Load the DWS execution contracts and configured personal todo policy."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ _CONTRACT_END = "<!-- DWS_RUNTIME_CONTRACT_END -->"
 _SHORTCUTS_START = "<!-- VISIBLE_SHORTCUTS_START -->"
 _MAX_SKILL_CHARS = 8000
 _MAX_TOTAL_CHARS = 18000
+_MAX_SCOPE_CHARS = 1600
 
 
 def _read_skill(skills_root: Path, expected_name: str) -> str:
@@ -58,7 +59,7 @@ def _read_skill(skills_root: Path, expected_name: str) -> str:
 
 
 def load_dws_skill_context(skills_root: str | Path | None = None) -> str:
-    """Return only the allowlisted official chat and todo execution contracts."""
+    """Load official contracts and an optional, bounded deployment policy."""
     if skills_root is None:
         configured_root = os.environ.get("DWS_SKILLS_ROOT")
         root = Path(configured_root).expanduser() if configured_root else Path.home() / ".agents" / "skills"
@@ -70,6 +71,17 @@ def load_dws_skill_context(skills_root: str | Path | None = None) -> str:
     for skill_name in skill_names:
         contract = _read_skill(root, skill_name)
         sections.append(f"### {skill_name}\n{contract}")
+
+    scope_path = os.environ.get("DINGTODO_TODO_SCOPE_FILE")
+    if scope_path:
+        try:
+            with Path(scope_path).open(encoding="utf-8") as scope_file:
+                scope = scope_file.read(_MAX_SCOPE_CHARS + 1).strip()
+        except (OSError, UnicodeError):
+            raise DwsSkillContextError("todo_scope_unavailable") from None
+        if not scope or len(scope) > _MAX_SCOPE_CHARS:
+            raise DwsSkillContextError("todo_scope_invalid")
+        sections.append(f"### Personal todo applicability policy\n{scope}")
 
     context = (
         "Official DWS skill contracts for message interpretation and task boundaries. "

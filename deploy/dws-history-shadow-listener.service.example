@@ -1,0 +1,26 @@
+# Uninstalled example: a future release transaction must render
+# @RELEASE_CODE_DIR@ to an immutable bundle code path before installation.
+[Unit]
+Description=Read-only DWS group history shadow listener
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=root
+Group=root
+Environment=PATH=/root/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=DWS_PARITY_STATE_DIR=
+StateDirectory=dingtodo-dws-history-shadow
+StateDirectoryMode=0700
+WorkingDirectory=@RELEASE_CODE_DIR@
+ExecStart=/usr/bin/python3 @RELEASE_CODE_DIR@/listener_engine.py --state-dir $STATE_DIRECTORY --mode shadow
+Restart=no
+RuntimeMaxSec=7h
+TimeoutStartSec=60s
+TimeoutStopSec=90s
+KillMode=mixed
+SendSIGKILL=yes
+UMask=0077
+StandardOutput=journal
+StandardError=null

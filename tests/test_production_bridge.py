@@ -755,7 +755,7 @@ def test_cli_help_and_constructor_plumbing_select_v2_and_native_adapters():
         patch("event_worker.WorkWriter"),
         patch("event_worker.configure_writer_environment"),
         patch("event_worker.JevV2Resolver", return_value="v2") as v2,
-        patch("event_worker.SemanticFallbackResolver", return_value="semantic") as semantic,
+        patch("event_worker.build_semantic_fallback_resolver", return_value="semantic") as semantic,
         patch("event_worker.TitleFieldResolver", return_value="title") as title,
         patch("event_worker.DateRoleFallbackResolver", return_value="date") as date_role,
         patch("event_worker.OneShotHistoryPoller") as poller,

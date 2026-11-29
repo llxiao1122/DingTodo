@@ -162,7 +162,8 @@ class ReaderTests(unittest.TestCase):
 
         with patch("dingtalk_reader.subprocess.run", side_effect=run) as subprocess_run:
             result = DingTalkReader().read_group(
-                conversation_id="synthetic-group", group_name="合成工班群", last_msg_time=None,
+                conversation_id="synthetic-group", group_name="合成工班群",
+                last_msg_time="2026-09-21T08:00:00+08:00",
                 end=datetime(2026, 9, 21, 10, 0, tzinfo=timezone(timedelta(hours=8))),
             )
 
@@ -177,6 +178,18 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual(normalized_child["message_id"], "synthetic-child")
         self.assertEqual(normalized_child["conversation_id"], "synthetic-group")
         self.assertEqual(by_id["synthetic-topic-reply"]["message_id"], "synthetic-topic-reply")
+        self.assertEqual(
+            [row["message_id"] for row in by_id["synthetic-root"]["thread_context_messages"]],
+            ["synthetic-topic-reply"],
+        )
+        self.assertEqual(
+            [row["message_id"] for row in by_id["synthetic-topic-reply"]["thread_context_messages"]],
+            ["synthetic-root"],
+        )
+        self.assertEqual(
+            normalize_event(by_id["synthetic-topic-reply"])["thread_context_messages"][0]["thread_id"],
+            "synthetic-thread",
+        )
         mget_call = next(call.args[0] for call in subprocess_run.call_args_list if "+messages-mget" in call.args[0])
         self.assertIn("--no-reactions", mget_call)
         self.assertIn("--no-threads", mget_call)
@@ -184,6 +197,50 @@ class ReaderTests(unittest.TestCase):
         self.assertIn("--group", thread_call)
         self.assertIn("synthetic-group", thread_call)
         self.assertIn("--thread-id", thread_call)
+
+    def test_old_thread_reply_is_context_only_outside_scan_window(self):
+        root = {
+            "messageId": "synthetic-current", "conversationId": "synthetic-group",
+            "createTime": "2026-09-21 09:00:00", "text": "请跟进该事项。",
+            "openConvThreadId": "synthetic-thread",
+        }
+        old_reply = {
+            "messageId": "synthetic-old-reply", "conversationId": "synthetic-group",
+            "createTime": "2026-09-20 09:02:00", "text": "补充旧事项背景。",
+        }
+        page = {"complete": True, "hasMore": False, "failedCount": 0, "messages": [root]}
+        mget = {"ok": True, "outcome": "success", "data": {
+            "complete": True, "hasMore": False, "failedCount": 0, "messages": [root],
+        }}
+        thread = {"ok": True, "outcome": "success", "data": {
+            "complete": True, "hasMore": False, "failedCount": 0, "messages": [old_reply],
+        }}
+
+        def completed(payload):
+            return SimpleNamespace(returncode=0, stdout=json.dumps(payload), stderr="")
+
+        def run(command, **_kwargs):
+            if "+chat-messages" in command:
+                return completed(page)
+            if "+messages-mget" in command:
+                return completed(mget)
+            if "+thread-replies" in command:
+                return completed(thread)
+            raise AssertionError("unexpected command")
+
+        with patch("dingtalk_reader.subprocess.run", side_effect=run):
+            result = DingTalkReader().read_group(
+                conversation_id="synthetic-group", group_name="合成工班群",
+                last_msg_time="2026-09-21T09:00:00+08:00",
+                end=datetime(2026, 9, 21, 10, 0, tzinfo=timezone(timedelta(hours=8))),
+            )
+
+        self.assertTrue(result["complete"])
+        self.assertEqual([row["message_id"] for row in result["messages"]], ["synthetic-current"])
+        self.assertEqual(
+            [row["message_id"] for row in result["messages"][0]["thread_context_messages"]],
+            ["synthetic-old-reply"],
+        )
 
     def test_partial_topic_reply_read_is_scoped_to_root_source_and_keeps_group_page(self):
         page = {
@@ -221,7 +278,8 @@ class ReaderTests(unittest.TestCase):
 
         with patch("dingtalk_reader.subprocess.run", side_effect=run):
             result = DingTalkReader().read_group(
-                conversation_id="synthetic-group", group_name="合成工班群", last_msg_time=None,
+                conversation_id="synthetic-group", group_name="合成工班群",
+                last_msg_time="2026-09-21T08:00:00+08:00",
                 end=datetime(2026, 9, 21, 10, 0, tzinfo=timezone(timedelta(hours=8))),
             )
 

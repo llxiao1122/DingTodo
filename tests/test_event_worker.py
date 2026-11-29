@@ -31,7 +31,12 @@ from event_worker import (  # noqa: E402
     should_process_group,
 )
 import llm_adapter  # noqa: E402
-from llm_adapter import CommandLlmResolver, LlmError, validate_llm_result  # noqa: E402
+from llm_adapter import (  # noqa: E402
+    CommandLlmResolver,
+    LlmError,
+    build_semantic_fallback_resolver,
+    validate_llm_result,
+)
 
 
 class EventWorkerTests(unittest.TestCase):
@@ -293,9 +298,17 @@ class EventWorkerTests(unittest.TestCase):
             return {"answers": answers}
         config={"config_group":[{"group_name":"铁炉西工班群","conversation_id":"c","purpose":"todo_scan"}],"config_staff":[[1,"李林骁","SELF","leader"],[2,"苗笑天","MIAO","executor"]],"active_routing_loaded":True,"responsibility_rules":{"materials":"苗笑天"}}
         resolver=JevV2Resolver(api_key="fake", transport=transport, new_policy=True)
-        processor=EventProcessor(config,{"name":"李林骁","user_id":"SELF"},llm_resolver=resolver,business_candidate_query_complete=True,semantic_fallback=None)
+        semantic_fallback = build_semantic_fallback_resolver(environ={})
+        self.assertIsNone(semantic_fallback)
+        processor = EventProcessor(
+            config,
+            {"name": "李林骁", "user_id": "SELF"},
+            llm_resolver=resolver,
+            business_candidate_query_complete=True,
+            semantic_fallback=semantic_fallback,
+        )
         result=processor.process_batch([{"conversation_id":"c","message_id":"mixed","create_time":"2026-10-07 09:00:00","text":"2026年10月6日已完成物资处置。"}])[0]
-        self.assertNotEqual(result["decision"],"CREATE")
+        self.assertEqual(result["decision"], "REVIEW")
 
     def test_new_policy_title_uses_later_explicit_request_and_preserves_full_detail(self):
         text = "2024年3月1日已完成危废转运。请各工班及时在系统中录入联单信息。"
@@ -406,7 +419,7 @@ class EventWorkerTests(unittest.TestCase):
         self.assertEqual(fallback.calls, 0)
         self.assertEqual(title.calls, 0)
         self.assertEqual(date_role.calls, 0)
-        self.assertEqual(processor.stats["llm_calls"], 0)
+        self.assertNotIn("llm_calls", processor.stats)
         self.assertEqual(processor.stats["semantic_fallback_calls"], 0)
         self.assertEqual(processor.stats["title_field_calls"], 0)
         self.assertEqual(processor.stats["date_role_fallback_calls"], 0)
@@ -562,7 +575,7 @@ class EventWorkerTests(unittest.TestCase):
             "config_group": [
                 {
                     "group_name": "铁炉西工班群",
-                    "conversation_id": "cid8QKDfYpg+85AWaskH8XHjQ==",
+                    "conversation_id": "synthetic-conversation-01==",
                     "purpose": "todo_scan",
                 },
                 {
@@ -573,10 +586,10 @@ class EventWorkerTests(unittest.TestCase):
             ]
         }
         processor = EventProcessor(runtime, {"name": "李林骁", "user_id": "self"})
-        self.assertEqual(processor.group_map["cid8QKDfYpg+85AWaskH8XHjQ=="], "铁炉西工班群")
+        self.assertEqual(processor.group_map["synthetic-conversation-01=="], "铁炉西工班群")
         self.assertTrue(
             should_process_group(
-                "cid8QKDfYpg+85AWaskH8XHjQ==",
+                "synthetic-conversation-01==",
                 processor.group_map,
             )
         )
@@ -631,7 +644,7 @@ class EventWorkerTests(unittest.TestCase):
             patch("builtins.print"),
         ):
             poller.return_value.run_once.return_value = {"status": "COMPLETED"}
-            status = main(["--once", "--llm-jev"])
+            status = main(["--once", "--summary-only", "--llm-jev", "--shadow-judgment", "--daily-recovery"])
 
         self.assertEqual(status, 0)
         resolver.assert_called_once_with()
@@ -670,7 +683,7 @@ class EventWorkerTests(unittest.TestCase):
         adapter = FakeAdapter()
         runtime = {
             "config_group": [
-                {"group_name": "铁炉西工班群", "conversation_id": "cid8QKDfYpg+85AWaskH8XHjQ==", "purpose": "todo_scan"},
+                {"group_name": "铁炉西工班群", "conversation_id": "synthetic-conversation-01==", "purpose": "todo_scan"},
                 {"group_name": "物资调配室", "conversation_id": "active-conversation", "purpose": "todo_scan"},
                 {"group_name": "不扫描", "conversation_id": "non-scan-conversation", "purpose": "other"},
             ]
@@ -678,11 +691,11 @@ class EventWorkerTests(unittest.TestCase):
         actions = load_existing_actions(adapter, runtime)
         self.assertEqual(
             [row["conversation_id"] for row in actions],
-            ["cid8QKDfYpg+85AWaskH8XHjQ==", "active-conversation"],
+            ["synthetic-conversation-01==", "active-conversation"],
         )
         self.assertEqual(
             [request["conversation_id"] for request in adapter.requests],
-            ["cid8QKDfYpg+85AWaskH8XHjQ==", "active-conversation"],
+            ["synthetic-conversation-01==", "active-conversation"],
         )
         self.assertTrue(all(request["view"] == "actions" for request in adapter.requests))
 
@@ -982,10 +995,10 @@ class EventWorkerTests(unittest.TestCase):
             configure_writer_environment()
             self.assertEqual(os.environ["HERMES_WORK_WRITER_ENV"], "/etc/cipher-work.env")
 
-    def test_execution_window_is_09_to_1730_beijing_time(self):
+    def test_execution_window_is_0900_inclusive_to_1730_exclusive_beijing_time(self):
+        self.assertFalse(within_execution_window(datetime.fromisoformat("2026-09-22T08:59:59+08:00")))
         self.assertTrue(within_execution_window(datetime.fromisoformat("2026-09-22T09:00:00+08:00")))
         self.assertTrue(within_execution_window(datetime.fromisoformat("2026-09-22T17:29:59+08:00")))
-        self.assertFalse(within_execution_window(datetime.fromisoformat("2026-09-22T08:59:59+08:00")))
         self.assertFalse(within_execution_window(datetime.fromisoformat("2026-09-22T17:30:00+08:00")))
 
     def test_event_processor_does_not_call_llm_before_department_scope_rejection(self):
@@ -1055,7 +1068,7 @@ class EventWorkerTests(unittest.TestCase):
                 },
                 business_candidates=[{
                     "key": "business_0",
-                    "text": "核查 mediaId:MEDIA-QR88 并联系+86 139-0011-2233，@王萌",
+                    "text": "核查 mediaId:MEDIA-QR88 并联系+86 130-0000-0000，@王萌",
                     "create_time": "2026-09-20 09:00:00",
                 }],
             )
@@ -1064,7 +1077,7 @@ class EventWorkerTests(unittest.TestCase):
         serialized_body = request_bodies[0]
         request_payload = json.loads(serialized_body)
         state = json.loads(request_payload["state"])
-        for secret in ("FILE-XY99", "13800138000", "李林骁", "MEDIA-QR88", "139-0011-2233", "王萌"):
+        for secret in ("FILE-XY99", "13800138000", "李林骁", "MEDIA-QR88", "130-0000-0000", "王萌"):
             self.assertNotIn(secret, serialized_body)
         self.assertIn("fileId=[RESOURCE_ID]", state["text"])
         self.assertIn("[PHONE]", state["text"])
@@ -1718,7 +1731,7 @@ class EventWorkerTests(unittest.TestCase):
             }]
         )
         self.assertEqual(resolver.calls, 1)
-        self.assertEqual(processor.stats["llm_calls"], 1)
+        self.assertNotIn("llm_calls", processor.stats)
         self.assertEqual(plans[0]["decision"], "CREATE")
         self.assertEqual(plans[0]["semantic_intent"], "follow_up")
         self.assertEqual(plans[0]["route_owner"], "苗笑天")
@@ -1744,7 +1757,7 @@ class EventWorkerTests(unittest.TestCase):
         self.assertEqual(plans[0]["decision"], "REVIEW")
         self.assertEqual(plans[0]["reason"], "llm_resolution_required")
         self.assertIn("llm_resolver_unavailable", plans[0]["warnings"])
-        self.assertEqual(processor.stats["llm_calls"], 0)
+        self.assertNotIn("llm_calls", processor.stats)
 
     def test_llm_failure_keeps_unresolved_semantics_in_review(self):
         class FailingResolver:
@@ -1780,7 +1793,7 @@ class EventWorkerTests(unittest.TestCase):
             {"code": "resolver_error", "stage": "validation"},
         )
         self.assertNotIn("test failure", json.dumps(plans[0]["llm_resolver_error"]))
-        self.assertEqual(processor.stats["llm_calls"], 1)
+        self.assertNotIn("llm_calls", processor.stats)
 
     def test_empty_llm_result_keeps_semantic_candidate_in_review(self):
         class EmptyResolver:
@@ -1810,7 +1823,7 @@ class EventWorkerTests(unittest.TestCase):
         )
         self.assertEqual(plans[0]["decision"], "REVIEW")
         self.assertEqual(plans[0]["reason"], "llm_resolution_incomplete")
-        self.assertEqual(processor.stats["llm_calls"], 1)
+        self.assertNotIn("llm_calls", processor.stats)
 
     def test_event_processor_skips_llm_for_existing_source_action(self):
         class FakeResolver:
@@ -1850,7 +1863,7 @@ class EventWorkerTests(unittest.TestCase):
         self.assertEqual(plans[0]["decision"], "IGNORE")
         self.assertEqual(plans[0]["reason"], "source_already_processed")
         self.assertEqual(resolver.calls, 0)
-        self.assertEqual(processor.stats["llm_calls"], 0)
+        self.assertNotIn("llm_calls", processor.stats)
 
     def test_recovered_source_in_later_batch_reuses_in_process_idempotency(self):
         class FakeResolver:
@@ -1888,7 +1901,7 @@ class EventWorkerTests(unittest.TestCase):
         self.assertEqual(replay[0]["decision"], "IGNORE")
         self.assertEqual(replay[0]["reason"], "source_already_processed")
         self.assertEqual(resolver.calls, 1)
-        self.assertEqual(processor.stats["llm_calls"], 1)
+        self.assertNotIn("llm_calls", processor.stats)
 
     def test_production_reuses_llm_enriched_event_for_final_id_planning(self):
         class FakeResolver:
@@ -2880,6 +2893,7 @@ class OneShotPollingTests(unittest.TestCase):
             reader=FakeReader(),
             dws=FakeDws(),
             resolver=llm_adapter.JevResolver(api_key="fake-key", transport=lambda *_: self.fail("no API call")),
+            shadow_judgment=True,
             processor_factory=FakeProcessor,
             now_factory=lambda: datetime.fromisoformat("2026-09-22T09:05:00+08:00"),
         )

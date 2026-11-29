@@ -20,6 +20,27 @@ def test_constrained_semantics_and_source_evidence_checked():
     assert result["applicability"]=="applicable"
     assert len(agent.calls)==1
 
+@pytest.mark.parametrize("evidence", ["not in source", "   ", "\n\t", "plan-only title"])
+def test_evidence_must_be_nonblank_and_locatable_in_original_source(evidence):
+    source = "请依据原文办理库存核对。"
+    answer={"applicability":"applicable","followup":"required","title_span":None,"due_key":"unknown","same_work":{},"evidence_spans":[evidence]}
+    resolver=SemanticFallbackResolver(agent_factory=lambda **kw:Agent(answer))
+    with pytest.raises(ValueError, match="semantic_fallback_evidence_invalid"):
+        resolver.resolve_context(
+            {"text":source},
+            {"decision":"REVIEW","reason":"jev_v2_action_uncertain","title":"plan-only title"},
+        )
+
+def test_evidence_accepts_exact_original_source_substring_only():
+    source = "请依据原文办理库存核对。"
+    answer={"applicability":"applicable","followup":"required","title_span":None,"due_key":"unknown","same_work":{},"evidence_spans":["库存核对"]}
+    resolver=SemanticFallbackResolver(agent_factory=lambda **kw:Agent(answer))
+    result=resolver.resolve_context(
+        {"text":source},
+        {"decision":"REVIEW","reason":"jev_v2_action_uncertain","title":"unrelated plan title"},
+    )
+    assert result["evidence_spans"] == ["库存核对"]
+
 def test_rejects_extra_owner_and_hallucinated_evidence():
     for extra in ({"owner":"bad"},{"evidence_spans":["not in source"]}):
         answer={"applicability":"unknown","followup":"unknown","title_span":None,"due_key":"unknown","same_work":{},"evidence_spans":[],**extra}

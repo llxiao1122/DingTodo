@@ -106,13 +106,75 @@ def test_daily_recovery_window_ends_before_general_evening_processing():
     assert after_reader.calls == []
 
 
+def test_general_history_poll_obeys_0900_inclusive_1730_exclusive_window():
+    cases = (
+        ("2026-10-09T08:59:59+08:00", False),
+        ("2026-10-09T09:00:00+08:00", True),
+        ("2026-10-09T17:29:59+08:00", True),
+        ("2026-10-09T17:30:00+08:00", False),
+    )
+
+    for moment, allowed in cases:
+        poller, adapter, reader = make_poller(daily_recovery=False)
+        poller.now_factory = lambda moment=moment: datetime.fromisoformat(moment)
+
+        result = poller.run_once()
+
+        if allowed:
+            assert result["status"] == "COMPLETED"
+            assert len(reader.calls) == 1
+            assert any(item["view"] == "runtime_config" for item in adapter.queries)
+        else:
+            assert result == {
+                "status": "SKIPPED",
+                "reason": "outside_execution_window",
+                "messages": 0,
+                "initial_cutoff": None,
+            }
+            assert adapter.queries == []
+            assert reader.calls == []
+
+
+def test_out_of_window_shadow_wakeup_keeps_hint_without_history_read(tmp_path):
+    from listener_engine import AtomicPendingState, CatchupCoordinator, WakeupRouter
+
+    state = AtomicPendingState(tmp_path / "state")
+    notices = []
+    router = WakeupRouter(
+        "conv-1", ("conv-1",), state, notify=lambda: notices.append("wake")
+    )
+    assert router.handle({
+        "event_id": "synthetic-event",
+        "conversation_id": "conv-1",
+        "message_id": "synthetic-message",
+        "create_time": "2026-10-09 17:30:00",
+    })
+    assert notices == ["wake"]
+
+    poller, adapter, reader = make_poller(daily_recovery=False)
+    poller.now_factory = lambda: datetime.fromisoformat("2026-10-09T17:30:00+08:00")
+    poller.history_replay_state = state
+    coordinator = CatchupCoordinator(
+        state, poller.run_once, tmp_path / "work.lock", mode="shadow", write_ledger=False
+    )
+
+    result = coordinator.run_once()
+
+    assert result["status"] == "SKIPPED"
+    assert result["reason"] == "outside_execution_window"
+    assert adapter.queries == []
+    assert reader.calls == []
+    assert state.history_event_snapshot()["conv-1"]
+    assert state.snapshot()["conv-1"] > 0
+
+
 def test_summary_only_worker_result_omits_source_plans_and_error_payloads():
     result = summary_result({
         "status": "COMPLETED",
         "messages": 1,
         "plans": [{"text": "private source body"}],
         "errors": [{"message_id": "private-id", "error": "private detail"}],
-        "stats": {"llm_calls": 1, "unmatched_conversations": ["private-conversation"]},
+        "stats": {"llm_calls": 1, "received": 1, "unmatched_conversations": ["private-conversation"]},
     })
-    assert result == {"status": "COMPLETED", "messages": 1, "stats": {"llm_calls": 1}}
+    assert result == {"status": "COMPLETED", "messages": 1, "stats": {"received": 1}}
     assert "private" not in repr(result)

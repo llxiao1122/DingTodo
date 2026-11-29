@@ -267,6 +267,7 @@ def _reconcile_notice(conn, batch_id: str, kind: str, bot_open_id: str,
 def _send_once(conn, batch_id: str, kind: str, text: str, profile: str, bot_open_id: str,
                app_id: str, owner_user_id: str, robot_code: str,
                prompt_time: str) -> str:
+    return 'disabled_personal_todo_mode'
     ensure_schema(conn)
     prior = conn.execute('SELECT text,status FROM review_auto_notice WHERE batch_id=? AND kind=?',
                          (batch_id, kind)).fetchone()
@@ -422,6 +423,7 @@ def _reconcile_clarification(conn, batch_id: str, bot_open_id: str,
 
 def _send_clarification_once(conn, batch_id: str, text: str, profile: str, bot_open_id: str,
                              owner_user_id: str, robot_code: str, prompt_time: str) -> str:
+    return 'disabled_personal_todo_mode'
     prior = conn.execute('SELECT prompt_text,status FROM review_clarification WHERE batch_id=?',
                          (batch_id,)).fetchone()
     if prior and prior[0] != text:
@@ -480,15 +482,14 @@ def process_needs_review_batch(conn, batch_id: str, profile: str, bot_open_id: s
                                                         conversation, owner, conn)
     ack = _send_ack_notice(conn, batch_id, profile, bot_open_id, app_id,
                            owner_user_id, robot_code, prompt_time, enabled=send_ack)
-    if ack != 'delivered':
-        return {'status': 'pending', 'reason': 'ack_delivery_unknown', 'batch': batch_id}
     clarification = _send_clarification_once(
         conn, batch_id, _clarification_text(batch_id, count), profile, bot_open_id,
         owner_user_id, robot_code, prompt_time,
     )
     if clarification != 'delivered':
-        return {'status': 'pending', 'reason': 'clarification_delivery_unknown', 'batch': batch_id}
-    return {'status': 'clarification_sent', 'batch': batch_id}
+        return {'status': 'pending', 'reason': 'clarification_delivery_unknown',
+                'ack_status': ack, 'batch': batch_id}
+    return {'status': 'clarification_sent', 'ack_status': ack, 'batch': batch_id}
 
 
 def _resolution(conn, batch_id: str, ordinal: int):

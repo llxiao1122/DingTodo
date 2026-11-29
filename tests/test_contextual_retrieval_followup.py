@@ -115,7 +115,7 @@ def test_process_batch_creates_only_the_causally_resolved_retrieval_followup():
         "event_condition_is_not_a_calendar_deadline"
     )
     assert model_calls == []
-    assert processor.stats["llm_calls"] == 0
+    assert "llm_calls" not in processor.stats
 
 
 @pytest.mark.parametrize(
@@ -143,7 +143,7 @@ def test_qualified_retrieval_instruction_stays_review(instruction):
     assert plans[1]["reason"] == "contextual_retrieval_context_unresolved"
     assert all(plan["decision"] != "CREATE" for plan in plans)
     assert model_calls == []
-    assert processor.stats["llm_calls"] == 0
+    assert "llm_calls" not in processor.stats
 
 
 def test_incomplete_candidate_query_cannot_use_contextual_create():
@@ -673,7 +673,7 @@ def test_mixed_workgroup_notice_uses_explicit_local_prefix_without_self_sender_m
     assert "送计量室" not in followup["title"]
     assert sum(plan["decision"] == "CREATE" for plan in plans) == 1
     assert model_calls == []
-    assert processor.stats["llm_calls"] == 0
+    assert "llm_calls" not in processor.stats
 
 
 def test_unprefixed_context_requires_verified_sender_in_a_configured_local_group():

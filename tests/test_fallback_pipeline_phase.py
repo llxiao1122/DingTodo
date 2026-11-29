@@ -387,7 +387,7 @@ def test_unknown_business_pool_stays_review_without_date_or_title_synthesis():
     assert processor.stats["semantic_fallback_calls"] == 0
     assert processor.stats["date_role_fallback_calls"] == 0
     assert processor.stats["title_field_calls"] == 0
-    assert processor.stats["llm_calls"] == 0
+    assert "llm_calls" not in processor.stats
 
 
 def test_incoming_private_pipeline_flags_are_removed_from_normalized_raw_payload():

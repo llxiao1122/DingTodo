@@ -9,10 +9,11 @@ group messages.  A later production writer must be a separate explicit phase.
 from __future__ import annotations
 
 import argparse
-from datetime import date, datetime, timedelta, timezone
+from datetime import date, datetime, time as clock_time, timedelta, timezone
 import json
 import os
 from pathlib import Path
+import stat
 import sys
 from typing import Any
 
@@ -30,6 +31,71 @@ from routing import derive_active_routing  # noqa: E402
 
 
 CHINA_TZ = timezone(timedelta(hours=8))
+EXECUTION_START = clock_time(9, 0)
+EXECUTION_END = clock_time(17, 30)
+CALENDAR_OVERRIDE_FILE = Path("/run/dingtodo-calendar-override.json")
+CALENDAR_OVERRIDE_MAX_BYTES = 512
+
+
+SCAN_WINDOW_OVERRIDE_FILE = Path("/run/dingtodo-scan-window-override.json")
+SCAN_WINDOW_OVERRIDE_MAX_BYTES = 512
+
+def runtime_scan_window_override_allows(moment: datetime) -> bool:
+    """Allow a root-owned, same-day early window that expires by normal close."""
+    if moment.tzinfo is None:
+        return False
+    try:
+        before_open = SCAN_WINDOW_OVERRIDE_FILE.lstat()
+    except OSError:
+        return False
+    if (not stat.S_ISREG(before_open.st_mode) or before_open.st_uid != 0
+            or stat.S_IMODE(before_open.st_mode) != 0o600):
+        return False
+    try:
+        fd = os.open(SCAN_WINDOW_OVERRIDE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        opened = os.fstat(fd)
+        if ((opened.st_dev, opened.st_ino) != (before_open.st_dev, before_open.st_ino)
+                or not stat.S_ISREG(opened.st_mode) or opened.st_uid != 0
+                or stat.S_IMODE(opened.st_mode) != 0o600):
+            return False
+        raw = os.read(fd, SCAN_WINDOW_OVERRIDE_MAX_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > SCAN_WINDOW_OVERRIDE_MAX_BYTES:
+        return False
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+        if not isinstance(payload, dict) or set(payload) != {"run_date", "not_before", "expires_at"}:
+            return False
+        run_date = date.fromisoformat(payload["run_date"])
+        not_before = datetime.fromisoformat(payload["not_before"])
+        expires_at = datetime.fromisoformat(payload["expires_at"])
+    except (KeyError, TypeError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
+        return False
+    if (payload["run_date"] != run_date.isoformat()
+            or not_before.tzinfo is None or expires_at.tzinfo is None
+            or not_before.utcoffset() != timedelta(hours=8)
+            or expires_at.utcoffset() != timedelta(hours=8)):
+        return False
+    local_now = moment.astimezone(CHINA_TZ)
+    local_start = not_before.astimezone(CHINA_TZ)
+    local_expiry = expires_at.astimezone(CHINA_TZ)
+    if (run_date != local_now.date() or local_start.date() != run_date
+            or local_expiry.date() != run_date or local_start.time() >= EXECUTION_START
+            or local_expiry.time() != EXECUTION_END or local_expiry <= local_start):
+        return False
+    return local_start <= local_now < local_expiry
+
+
+def within_execution_window(moment: datetime) -> bool:
+    local = moment.astimezone(CHINA_TZ)
+    if EXECUTION_START <= local.time() < EXECUTION_END:
+        return True
+    return local.time() < EXECUTION_START and runtime_scan_window_override_allows(local)
+
 
 def _local_date(value: Any) -> str:
     if isinstance(value, date):
@@ -44,13 +110,75 @@ def _local_naive(value: str) -> datetime:
     return parsed.astimezone(CHINA_TZ).replace(tzinfo=None)
 
 
-def calendar_gate(config: dict[str, Any], run_date: date) -> dict[str, Any]:
+def _calendar_override_allows(run_date: date, now: datetime) -> bool:
+    if now.tzinfo is None:
+        return False
+    try:
+        before_open = CALENDAR_OVERRIDE_FILE.lstat()
+    except OSError:
+        return False
+    if (not stat.S_ISREG(before_open.st_mode) or before_open.st_uid != 0
+            or stat.S_IMODE(before_open.st_mode) != 0o600):
+        return False
+    try:
+        fd = os.open(CALENDAR_OVERRIDE_FILE, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return False
+    try:
+        opened = os.fstat(fd)
+        if ((opened.st_dev, opened.st_ino) != (before_open.st_dev, before_open.st_ino)
+                or not stat.S_ISREG(opened.st_mode) or opened.st_uid != 0
+                or stat.S_IMODE(opened.st_mode) != 0o600):
+            return False
+        raw = os.read(fd, CALENDAR_OVERRIDE_MAX_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > CALENDAR_OVERRIDE_MAX_BYTES:
+        return False
+    try:
+        payload = json.loads(raw.decode("utf-8"))
+        override_date = payload["run_date"]
+        expiry_text = payload["expires_at"]
+        if (not isinstance(payload, dict) or set(payload) != {"run_date", "expires_at"}
+                or not isinstance(override_date, str) or not isinstance(expiry_text, str)):
+            return False
+        parsed_date = date.fromisoformat(override_date)
+        expiry = datetime.fromisoformat(expiry_text)
+    except (KeyError, TypeError, UnicodeDecodeError, ValueError, json.JSONDecodeError):
+        return False
+    if override_date != parsed_date.isoformat() or parsed_date != run_date:
+        return False
+    if expiry.tzinfo is None or expiry.utcoffset() != timedelta(hours=8):
+        return False
+    local_now = now.astimezone(CHINA_TZ)
+    local_expiry = expiry.astimezone(CHINA_TZ)
+    return (
+        local_now.date() == run_date
+        and local_expiry.date() == run_date
+        and local_expiry.time() <= EXECUTION_END
+        and local_expiry > local_now
+    )
+
+
+def calendar_gate(config: dict[str, Any], run_date: date, *, now: datetime | None = None,
+                  allow_runtime_override: bool = False) -> dict[str, Any]:
     rows = [row for row in config.get("config_calendar", []) if _local_date(row.get("dt")) == run_date.isoformat()]
-    if len(rows) != 1:
-        return {"allowed": False, "reason": "calendar_missing_or_ambiguous", "rows": rows}
-    day_type = str(rows[0].get("day_type") or "").strip().lower()
     allowed_types = {"workday", "holiday_shift", "调休", "工作日"}
-    return {"allowed": day_type in allowed_types, "day_type": day_type, "row": rows[0]}
+    row = rows[0] if len(rows) == 1 else None
+    day_type = str((row or {}).get("day_type") or "").strip().lower()
+    if row is not None and day_type in allowed_types:
+        return {"allowed": True, "day_type": day_type, "row": row}
+    override_now = now or datetime.now(CHINA_TZ)
+    if allow_runtime_override and _calendar_override_allows(run_date, override_now):
+        return {
+            "allowed": True,
+            "day_type": "runtime_override",
+            "reason": "runtime_workday_override",
+            "row": row,
+        }
+    if row is None:
+        return {"allowed": False, "reason": "calendar_missing_or_ambiguous", "rows": rows}
+    return {"allowed": False, "day_type": day_type, "row": row}
 
 
 def build_planner_config(config: dict[str, Any], run_date: date | None = None) -> dict[str, Any]:

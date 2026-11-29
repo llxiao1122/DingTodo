@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import math
+from datetime import datetime, timedelta
 from pathlib import Path
 import signal
 import sys
@@ -27,6 +28,9 @@ from listener_engine import (
     load_configured_group_ids,
     safe_log,
 )
+from live_runner import (
+    CHINA_TZ, EXECUTION_END, EXECUTION_START, runtime_scan_window_override_allows,
+)
 
 
 DEFAULT_INTERVAL_SECONDS = 900
@@ -35,6 +39,7 @@ APPROVED_ROLLOUT_FLOOR = _parse_not_before_argument(DEFAULT_NOT_BEFORE)
 DEFAULT_RETRY_LIMIT = 2
 DEFAULT_RETRY_BASE_SECONDS = 30.0
 MAX_RETRY_DELAY_SECONDS = 300.0
+MAX_SLOT_START_LATENESS_SECONDS = 30.0
 
 
 def build_argument_parser() -> argparse.ArgumentParser:
@@ -42,11 +47,17 @@ def build_argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--state-dir", required=True, help="shared private durable listener state directory")
     parser.add_argument("--interval-seconds", type=int, default=DEFAULT_INTERVAL_SECONDS)
     parser.add_argument("--max-cycles", type=int, help="bounded cycle count for tests and acceptance")
+    parser.add_argument(
+        "--disable-event-history-replay", action="store_true",
+        help="leave event history snapshots for the independent daily recovery worker",
+    )
     parser.add_argument("--mode", choices=("shadow", "test", "production"), default="shadow")
     parser.add_argument("--write-ledger", action="store_true")
     parser.add_argument("--allow-external-writes", action="store_true")
     parser.add_argument("--llm-jev", action="store_true")
     parser.add_argument("--jev-v2-policy", action="store_true")
+    parser.add_argument("--terra-v2-policy", action="store_true")
+    parser.add_argument("--pi-judgment", action="store_true", help="use Pi as the only semantic judge")
     parser.add_argument("--semantic-fallback", action="store_true")
     parser.add_argument("--title-fields", action="store_true")
     parser.add_argument("--date-role-fallback", action="store_true")
@@ -59,6 +70,61 @@ def build_argument_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _next_wall_clock_scan_slot(moment: datetime, interval_seconds: float) -> datetime:
+    """Return the next future wall-clock slot inside the configured scan window."""
+    local = moment.replace(tzinfo=CHINA_TZ) if moment.tzinfo is None else moment.astimezone(CHINA_TZ)
+    window_start = local.replace(
+        hour=EXECUTION_START.hour, minute=EXECUTION_START.minute, second=0, microsecond=0,
+    )
+    window_end = local.replace(
+        hour=EXECUTION_END.hour, minute=EXECUTION_END.minute, second=0, microsecond=0,
+    )
+    if local < window_start:
+        if runtime_scan_window_override_allows(local):
+            return local
+        return window_start
+    if local >= window_end:
+        return window_start + timedelta(days=1)
+
+    elapsed_seconds = (local - window_start).total_seconds()
+    next_slot_index = math.floor(elapsed_seconds / interval_seconds) + 1
+    candidate = window_start + timedelta(seconds=next_slot_index * interval_seconds)
+    if candidate >= window_end:
+        return window_start + timedelta(days=1)
+    return candidate
+
+
+def _following_wall_clock_scan_slot(
+    current_slot: datetime,
+    completed_at: datetime,
+    interval_seconds: float,
+) -> datetime:
+    """Advance one wall-clock slot, skipping missed slots and the recovery boundary."""
+    local_completed = (
+        completed_at.replace(tzinfo=CHINA_TZ)
+        if completed_at.tzinfo is None
+        else completed_at.astimezone(CHINA_TZ)
+    )
+    window_start = current_slot.replace(
+        hour=EXECUTION_START.hour, minute=EXECUTION_START.minute, second=0, microsecond=0,
+    )
+    window_end = current_slot.replace(
+        hour=EXECUTION_END.hour, minute=EXECUTION_END.minute, second=0, microsecond=0,
+    )
+    if current_slot < window_start:
+        if local_completed >= window_start:
+            return _next_wall_clock_scan_slot(local_completed, interval_seconds)
+        elapsed_from_open = (local_completed - window_start).total_seconds()
+        next_slot_index = math.floor(elapsed_from_open / interval_seconds) + 1
+        return window_start + timedelta(seconds=next_slot_index * interval_seconds)
+    next_slot = current_slot + timedelta(seconds=interval_seconds)
+    if next_slot >= window_end:
+        return window_start + timedelta(days=1)
+    if local_completed > next_slot + timedelta(seconds=MAX_SLOT_START_LATENESS_SECONDS):
+        return _next_wall_clock_scan_slot(local_completed, interval_seconds)
+    return next_slot
+
+
 def run_resident(
     poller: Any,
     *,
@@ -67,11 +133,14 @@ def run_resident(
     lock_path: str | Path,
     interval_seconds: float = DEFAULT_INTERVAL_SECONDS,
     max_cycles: int | None = None,
+    replay_history_events: bool = True,
     stop_event: threading.Event | None = None,
     monotonic: Callable[[], float] | None = None,
     wait: Callable[[float], bool] | None = None,
     retry_limit: int = 2,
     retry_base_seconds: float = 30,
+    align_to_wall_clock: bool = False,
+    wall_clock: Callable[[], datetime] | None = None,
     output: Callable[[dict[str, Any]], None] | None = None,
 ) -> int:
     """Run serialized history cycles on a monotonic cadence until stopped."""
@@ -86,10 +155,19 @@ def run_resident(
     stop = stop_event or threading.Event()
     monotonic_now = monotonic or time.monotonic
     wait_for_stop = wait or stop.wait
+    wall_now = wall_clock or (lambda: datetime.now(CHINA_TZ))
     emit = output or safe_log
     attempts = 0
     last_status: str | None = None
-    next_start = monotonic_now()
+    scheduled_wall_slot = None
+    if align_to_wall_clock:
+        scheduled_wall_slot = _next_wall_clock_scan_slot(wall_now(), interval_seconds)
+        initial_wall = wall_now().astimezone(CHINA_TZ)
+        next_start = monotonic_now() + max(
+            0.0, (scheduled_wall_slot - initial_wall).total_seconds(),
+        )
+    else:
+        next_start = monotonic_now()
 
     while not stop.is_set() and (max_cycles is None or attempts < max_cycles):
         remaining = next_start - monotonic_now()
@@ -97,6 +175,15 @@ def run_resident(
             break
         if stop.is_set():
             break
+        if align_to_wall_clock and scheduled_wall_slot is not None:
+            current_wall = wall_now().astimezone(CHINA_TZ)
+            if current_wall < scheduled_wall_slot:
+                next_start = monotonic_now() + (scheduled_wall_slot - current_wall).total_seconds()
+                continue
+            if (current_wall - scheduled_wall_slot).total_seconds() > MAX_SLOT_START_LATENESS_SECONDS:
+                scheduled_wall_slot = _next_wall_clock_scan_slot(current_wall, interval_seconds)
+                next_start = monotonic_now() + (scheduled_wall_slot - current_wall).total_seconds()
+                continue
 
         retry_index = 0
         while not stop.is_set() and (max_cycles is None or attempts < max_cycles):
@@ -107,6 +194,7 @@ def run_resident(
                 scope_loader=scope_loader,
                 lock_path=lock_path,
                 stop_event=stop,
+                replay_history_events=replay_history_events,
             )
             if outcome.get("status") != "STOPPED":
                 emit(outcome)
@@ -127,6 +215,16 @@ def run_resident(
         if stop.is_set() or (max_cycles is not None and attempts >= max_cycles):
             break
 
+        if align_to_wall_clock and scheduled_wall_slot is not None:
+            completed_at = wall_now().astimezone(CHINA_TZ)
+            scheduled_wall_slot = _following_wall_clock_scan_slot(
+                scheduled_wall_slot, completed_at, interval_seconds,
+            )
+            next_start = monotonic_now() + max(
+                0.0, (scheduled_wall_slot - completed_at).total_seconds(),
+            )
+            continue
+
         # Keep an absolute cadence. If work/retries crossed one or more ticks,
         # skip them and wait for the next future tick instead of spinning.
         next_start += interval_seconds
@@ -146,6 +244,7 @@ def _run_cycle(
     scope_loader: Callable[[], Any],
     lock_path: str | Path,
     stop_event: threading.Event,
+    replay_history_events: bool = True,
 ) -> dict[str, Any]:
     """Share recovery's lock and pending generations around one poller pass."""
     if stop_event.is_set():
@@ -158,9 +257,9 @@ def _run_cycle(
             state.retain_scope(group_ids)
             state.ensure_pending(group_ids)
             snapshot = state.snapshot()
-            history_snapshot = state.history_event_snapshot()
-            history_error_snapshot = state.history_event_errors_snapshot()
-            poller.history_replay_state = state
+            history_snapshot = state.history_event_snapshot() if replay_history_events else {}
+            history_error_snapshot = state.history_event_errors_snapshot() if replay_history_events else {}
+            poller.history_replay_state = state if replay_history_events else None
             try:
                 result = poller.run_once()
             except Exception as exc:
@@ -208,6 +307,8 @@ def _validate_resident_options(args: argparse.Namespace, parser: argparse.Argume
         parser.error("--interval-seconds must be positive")
     if args.max_cycles is not None and args.max_cycles < 1:
         parser.error("--max-cycles must be positive")
+    if args.pi_judgment and args.not_before == APPROVED_ROLLOUT_FLOOR:
+        parser.error('--pi-judgment requires an explicit deployment cutoff')
     if args.not_before < APPROVED_ROLLOUT_FLOOR:
         parser.error("--not-before may not precede 2026-10-08T00:00:00+08:00")
     validate_history_options(args, parser)
@@ -232,7 +333,9 @@ def main(argv: list[str] | None = None) -> int:
             lock_path=Path(args.state_dir) / "work.lock",
             interval_seconds=args.interval_seconds,
             max_cycles=args.max_cycles,
+            replay_history_events=not args.disable_event_history_replay,
             stop_event=stop,
+            align_to_wall_clock=True,
         )
     finally:
         for sig, handler in previous_handlers.items():

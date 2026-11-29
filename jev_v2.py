@@ -5,22 +5,146 @@ import math
 import os
 import urllib.request
 import urllib.error
+import socket
+import ssl
+from datetime import datetime, timedelta, timezone
 from typing import Any
 import re
 from llm_adapter import JevResolver
 from llm_adapter import LlmError, _has_unredacted_jev_content, _redact_jev_text, _empty_redaction_counts, _message_mention_names
+
+
+def _safe_transport_category(exc: BaseException) -> str:
+    """Return a fixed, content-free class for transport telemetry."""
+    if isinstance(exc, urllib.error.HTTPError):
+        return "http_status"
+    reason = exc.reason if isinstance(exc, urllib.error.URLError) else None
+    for candidate in (exc, reason):
+        if isinstance(candidate, TimeoutError):
+            return "timeout"
+        if isinstance(candidate, ssl.SSLError):
+            return "tls"
+        if isinstance(candidate, socket.gaierror):
+            return "dns"
+        if isinstance(candidate, ConnectionError):
+            return "connection"
+    if isinstance(exc, (urllib.error.URLError, OSError)):
+        return "network"
+    return "other"
+
 
 class JevV2Resolver:
     """One bounded Noul judgment; transport injectable and no implicit activation."""
     endpoint = "https://api.typesafe.ai/v1/systemone"
     model = "jev-1.14.0"
     MAX_SOURCE_CHARS = 4000
+    MAX_THREAD_CONTEXT_MESSAGES = 8
+    MAX_THREAD_CONTEXT_MESSAGE_CHARS = 1200
+    MAX_THREAD_CONTEXT_CHARS = 3600
     def __init__(self, api_key: str | None = None, *, timeout: float = 20, transport=None, new_policy: bool = False):
         self.api_key = (api_key or os.environ.get("TYPESAFE_API_KEY", "")).strip()
         self.new_policy = bool(new_policy)
         self.timeout = min(max(float(timeout), 1.0), 60.0)
         self.transport = transport
         self.last_redaction_counts = _empty_redaction_counts()
+
+    @staticmethod
+    def _reference_ids(message: dict[str, Any]) -> set[str]:
+        values = {
+            str(message[key]).strip()
+            for key in ("reply_to_message_id", "quoted_message_id", "related_message_id")
+            if message.get(key) not in (None, "")
+        }
+        quoted = message.get("quoted_message")
+        if isinstance(quoted, dict):
+            values.update(
+                str(quoted[key]).strip()
+                for key in ("message_id", "messageId", "open_message_id", "openMessageId")
+                if quoted.get(key) not in (None, "")
+            )
+        return values
+
+    def _context_messages(
+        self, message: dict[str, Any], mention_names: set[str]
+    ) -> tuple[list[dict[str, str]], dict[str, int]]:
+        related = message.get("related_contexts") or []
+        threaded = message.get("thread_context_messages") or []
+        if not isinstance(related, list) or not isinstance(threaded, list):
+            raise LlmError("jev_v2_context_invalid")
+        if message.get("thread_context_status") == "partial" and (threaded or message.get("thread_id")):
+            raise LlmError("jev_v2_context_incomplete")
+
+        conversation_id = str(message.get("conversation_id") or "").strip()
+        group = str(message.get("group") or "").strip()
+        current_id = str(message.get("message_id") or "").strip()
+        thread_id = str(message.get("thread_id") or "").strip()
+        references = self._reference_ids(message)
+        rows: dict[str, dict[str, Any]] = {}
+        for field, values in (("related_contexts", related), ("thread_context_messages", threaded)):
+            for row in values:
+                if not isinstance(row, dict):
+                    raise LlmError("jev_v2_context_invalid")
+                context_id = str(row.get("message_id") or "").strip()
+                context_conversation = str(row.get("conversation_id") or "").strip()
+                context_group = str(row.get("group") or "").strip()
+                context_text = row.get("text")
+                if (
+                    not context_id or context_id == current_id
+                    or context_conversation != conversation_id
+                    or context_group != group
+                    or not isinstance(context_text, str) or not context_text.strip()
+                ):
+                    raise LlmError("jev_v2_context_invalid")
+                explicitly_referenced = context_id in references
+                same_thread = bool(thread_id and str(row.get("thread_id") or "").strip() == thread_id)
+                if field == "related_contexts" and not explicitly_referenced:
+                    raise LlmError("jev_v2_context_invalid")
+                if field == "thread_context_messages" and not same_thread:
+                    raise LlmError("jev_v2_context_invalid")
+                rows.setdefault(context_id, row)
+
+        if len(rows) > self.MAX_THREAD_CONTEXT_MESSAGES:
+            raise LlmError("jev_v2_context_overflow")
+        current_time = self._parse_context_time(message.get("create_time"))
+        contexts: list[dict[str, str]] = []
+        counts = _empty_redaction_counts()["message"]
+        total_chars = 0
+        for row in rows.values():
+            original = row["text"].strip()
+            if len(original) > self.MAX_THREAD_CONTEXT_MESSAGE_CHARS:
+                raise LlmError("jev_v2_context_incomplete")
+            total_chars += len(original)
+            if total_chars > self.MAX_THREAD_CONTEXT_CHARS:
+                raise LlmError("jev_v2_context_overflow")
+            context_names = _message_mention_names(row)
+            redacted, redaction_counts = _redact_jev_text(
+                original, set(context_names) | set(mention_names)
+            )
+            for category, count in redaction_counts.items():
+                if category in counts:
+                    counts[category] += count
+            context_time = self._parse_context_time(row.get("create_time"))
+            relative = "related"
+            if current_time is not None and context_time is not None:
+                relative = "before" if context_time < current_time else "after" if context_time > current_time else "same_time"
+            contexts.append({
+                "relative": relative,
+                "message_time": str(row.get("create_time") or "")[:64],
+                "text": redacted,
+            })
+        return contexts, counts
+
+    @staticmethod
+    def _parse_context_time(value: Any) -> datetime | None:
+        if not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone(timedelta(hours=8)))
+        return parsed
     def _post(self, payload):
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         if _has_unredacted_jev_content(body.decode("utf-8")):
@@ -34,7 +158,7 @@ class JevV2Resolver:
             with urllib.request.urlopen(request, timeout=self.timeout) as response:
                 result = json.loads(response.read(65536).decode("utf-8"))
         except (urllib.error.URLError, TimeoutError, OSError) as exc:
-            raise LlmError("jev_transport_failed:" + type(exc).__name__) from None
+            raise LlmError("jev_transport_failed:" + _safe_transport_category(exc)) from None
         except (UnicodeDecodeError, json.JSONDecodeError) as exc:
             raise LlmError("jev_invalid_response:" + type(exc).__name__) from None
         if not isinstance(result, dict): raise LlmError("jev_invalid_response:object_required")
@@ -48,6 +172,10 @@ class JevV2Resolver:
             raise LlmError("jev_v2_source_incomplete")
         mention_names = _message_mention_names(message)
         text, counts = _redact_jev_text(original_text, mention_names)
+        thread_context, context_counts = self._context_messages(message, mention_names)
+        for category, count in context_counts.items():
+            if category in counts:
+                counts[category] += count
         text, extra_ids = re.subn(r"(?i)(任务\s*ID\s*[:=]\s*)[A-Za-z0-9._-]+", r"\1[TASK_ID]", text)
         counts["embedded_ids"] += extra_ids
         self.last_redaction_counts = {"message": counts, "business_candidates": dict(_empty_redaction_counts()["business_candidates"]), "total": dict(counts)}
@@ -128,6 +256,8 @@ class JevV2Resolver:
             self.last_redaction_counts["total"][category] += count
         clause_options.update({"none":"未选择任何条款", "uncertain":"无法可靠选择条款"})
         state={"text":text,"business_candidates":candidates,"date_candidates":dates}
+        if thread_context:
+            state["thread_context"] = thread_context
         date_role_candidates = []
         if self.new_policy:
             for key, role in date_roles.items():
@@ -163,7 +293,24 @@ class JevV2Resolver:
         questions={}
         if self.new_policy:
             questions.update({"applies_to_workgroup":{"type":"noul","instructions":"Does the substantive work in state.text apply to the managed 铁炉西工班 or 李林骁? Read state.policy_context: broad_workgroup_mentioned and all_employee_mentioned are positive applicability evidence; workgroup_role_mentioned addresses 工班长; self_directly_mentioned supports self applicability. A named-other-only task does not apply personally. Apply these rules: broad workgroup/all-employee work may apply without personal mention; department-clerk or department-only work does not; explicit named assignment to another person does not create a task for 李林骁; self-authored dispatch is not re-created. Do not infer applicability from room alone. A directly named workgroup or self/role target is in scope unless source wording clearly excludes them. Answer near 0.5 only for consequential unresolved scope/context.","criteria":{"true":"适用于铁炉西工班/李林骁，包括工班范围通知和工班长角色指派","false":"仅科室/内勤事项、明确指定其他人员，或无关事项"}},
-              "needs_follow_up":{"type":"noul","instructions":"Does the applicable matter warrant implementation/follow-up by the workgroup or 李林骁? Include concrete tasks, safety reminders, policy/frequency changes, termination of duty arrangements, relevant hazardous-waste lists/procedures, requests to report/check whether work is complete, and operational notices requiring subsequent action. A notice/知悉/提醒 or question asking for status can be a follow-up; do not require imperative phrasing. No explicit deadline is required. Exclude acknowledgements/completion reports from the sender and purely informational content with no implementation need. A clear multi-clause matter remains actionable: preserve all source wording; independent tasks can be split by deterministic code, otherwise review specifically.","criteria":{"true":"有落实、核对、传达、调整或后续提醒需要","false":"无需后续落实，纯信息/回执/完成反馈"}}})
+              "needs_follow_up":{"type":"noul","instructions":"Does the applicable matter warrant implementation/follow-up by the workgroup or 李林骁? Include concrete tasks, safety reminders, policy/frequency changes, termination of duty arrangements, relevant hazardous-waste lists/procedures, requests to report/check whether work is complete, and operational notices requiring subsequent action. A notice/知悉/提醒 or question asking for status can be a follow-up; do not require imperative phrasing. No explicit deadline is required. Exclude acknowledgements/completion reports from the sender and purely informational content with no implementation need. Meetings count only when they require preparation, post-meeting delivery, or another follow-up; a time/attendance notice alone does not. Distinguish pure immediate status/receipt from work still to do. A clear multi-clause matter remains actionable: preserve all source wording; independent tasks can be split by deterministic code, otherwise review specifically.","criteria":{"true":"有落实、准备、交付、核对、传达、调整或后续提醒需要","false":"无需后续落实，纯信息/回执/完成反馈"}}})
+        if self.new_policy and thread_context:
+            questions["thread_relation"] = {
+                "type": "choice",
+                "instructions": (
+                    "只判断当前 state.text 与 state.thread_context 的关系。上下文是同一会话/话题中已核实的相关消息；"
+                    "不要把上下文里的旧任务直接归给当前发送人，也不要从上下文生成新事实。区分当前消息提出独立新工作、"
+                    "补充同一事项、改变该事项期限、报告完成/取消、仅作收到/状态回应；若无法确定选 uncertain。"
+                ),
+                "criteria": {
+                    "new_follow_up": "当前消息要求一项独立的新后续工作",
+                    "supplement_existing": "当前消息补充同一事项的执行内容或信息",
+                    "deadline_change": "当前消息改变同一事项的截止时间",
+                    "complete_or_cancel": "当前消息报告完成或取消同一事项",
+                    "status_only": "当前消息只作收到、确认或状态回应，没有新工作",
+                    "uncertain": "无法可靠判断关系",
+                },
+            }
         questions.update({"prospective_action":{"type":"noul","instructions":"Does this message clearly request or describe a specific task still to be done? Judge only source semantics; do not infer routing, ownership, dates, or authorize writes.","criteria":{"true":"明确存在仍需执行的具体工作","false":"没有未来待执行工作"}}})
         if not self.new_policy:
             questions["source_clause"]={"type":"choice","instructions":"从原文条款中选择完整相关条款；保留期限和约束。多项独立行动不可只选一项，应选择 uncertain。只选择候选，不生成文本。","criteria":clause_options}
@@ -195,7 +342,7 @@ class JevV2Resolver:
         if not isinstance(answers,dict) or set(answers)!=set(questions): raise LlmError("jev_v2_answer_schema_invalid")
         output={}
         for key,answer in answers.items():
-            if key in {"due_date","source_clause"} or key.startswith("date_role_"):
+            if key in {"due_date","source_clause","thread_relation"} or key.startswith("date_role_"):
                 if not isinstance(answer,dict) or answer.get("type")!="choice" or set(answer)!={"type","choice","probabilities","confidence"}: raise LlmError("jev_v2_answer_schema_invalid")
                 continue
             if not isinstance(answer,dict) or answer.get("type")!="noul" or set(answer)!={"type","noul"}: raise LlmError("jev_v2_answer_schema_invalid")
@@ -209,6 +356,16 @@ class JevV2Resolver:
             if choice in clause_map: output["source_clause"] = clause_map[choice]
         elif self.new_policy:
             output.update(source_clause_choice="none", source_clause_confidence=1.0, source_clause_margin=1.0, source_clause_overflow=clause_overflow)
+        if "thread_relation" in answers:
+            options = questions["thread_relation"]["criteria"]
+            choice, confidence, margin = JevResolver._choice(
+                answers["thread_relation"], options, "thread_relation"
+            )
+            output.update(
+                thread_relation_choice=choice,
+                thread_relation_confidence=confidence,
+                thread_relation_margin=margin,
+            )
         if "due_date" in answers:
             choice, confidence, margin = JevResolver._choice(answers["due_date"], date_options, "due_date")
             output["due_date_choice"] = choice

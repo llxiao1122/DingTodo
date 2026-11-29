@@ -8,7 +8,7 @@ Ledger writes and external todo writes require separate explicit flags.
 from __future__ import annotations
 
 import argparse
-from datetime import date, datetime, time as clock_time, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 import hashlib
 import json
 import math
@@ -29,7 +29,8 @@ if str(POLARDB_ROOT) not in sys.path:
     sys.path.insert(0, str(POLARDB_ROOT))
 
 from workflows.polardb_work_adapter.query import WorkQueryAdapter  # noqa: E402
-from workflows.polardb_work_writer.writer import WorkWriter  # noqa: E402
+sys.path.insert(0, str(SCRIPT_DIRECTORY / 'writer_candidate'))
+from polardb_work_writer.writer import WorkWriter  # noqa: E402
 
 from dingtalk_reader import DingTalkReader, parse_not_before  # noqa: E402
 from assignment_policy import persistable_assignment_audit  # noqa: E402
@@ -49,6 +50,7 @@ from todo_execution import (  # noqa: E402
     create_claimed_task,
 )
 from jev_v2 import JevV2Resolver
+from terra_v2 import TerraV2Resolver
 from llm_adapter import (  # noqa: E402
     CommandLlmResolver,
     DateRoleFallbackResolver,
@@ -60,6 +62,7 @@ from llm_adapter import (  # noqa: E402
     TitleFieldResolver,
     _message_mention_names,
     _redact_jev_text,
+    build_semantic_fallback_resolver,
     build_semantic_fallback_context,
     build_title_field_context,
     validate_semantic_fallback_result,
@@ -71,8 +74,12 @@ from live_runner import (  # noqa: E402
     build_planner_config,
     group_specs,
     read_all,
+    within_execution_window,
 )
 from runner import plan_batch  # noqa: E402
+from historical_todo_patterns import historical_evidence  # noqa: E402
+from rule_first import classify_rule_first  # noqa: E402
+from review_wakeup import is_new_review, wake_review_scheduler  # noqa: E402
 from routing import (  # noqa: E402
     ACTION_TERMS,
     CONTEXTUAL_FOLLOWUP_VERIFIED_TOKEN,
@@ -90,15 +97,6 @@ from routing import (  # noqa: E402
 
 
 CHINA_TZ = timezone(timedelta(hours=8))
-EXECUTION_START = clock_time(9, 0)
-EXECUTION_END = clock_time(17, 30)
-
-
-def within_execution_window(moment: datetime) -> bool:
-    local = moment.astimezone(CHINA_TZ)
-    return EXECUTION_START <= local.time() < EXECUTION_END
-
-
 def configure_writer_environment() -> None:
     os.environ.setdefault("HERMES_WORK_WRITER_ENV", "/etc/cipher-work.env")
 
@@ -224,6 +222,9 @@ _SAFE_RESOLVER_CODES = frozenset({
     "title_runtime_failed", "title_runtime_incomplete", "title_returned_non_json",
     "title_compiler_invalid_title", "title_compiler_replan_incomplete",
 })
+_SAFE_JEV_TRANSPORT_CATEGORIES = frozenset({
+    "connection", "dns", "http_status", "network", "other", "timeout", "tls",
+})
 
 
 def _safe_resolver_failure(exc: BaseException) -> dict[str, str]:
@@ -252,7 +253,12 @@ def _safe_resolver_failure(exc: BaseException) -> dict[str, str]:
         stage = "transport"
     else:
         stage = "validation"
-    return {"code": code, "stage": stage}
+    failure = {"code": code, "stage": stage}
+    if code == "jev_transport_failed":
+        category = raw.partition(":")[2]
+        if category in _SAFE_JEV_TRANSPORT_CATEGORIES:
+            failure["transport_category"] = category
+    return failure
 
 
 def _record_resolver_failure(plan: dict[str, Any], field: str, exc: BaseException) -> None:
@@ -785,6 +791,478 @@ def _instruction_clause_scope(
     return "unresolved"
 
 
+# This rescue is deliberately narrower than semantic fallback.  It is only
+# used after the normal resolver has produced REVIEW, and only for an exact,
+# current-source, self-only clause whose title can be copied from that clause.
+_WIDE_CREATE_ACTION_TERMS = frozenset(
+    {*(term for term in _SCOPE_ACTION_TERMS if term not in {"请", "需要"}), "发我", "发给我", "告知我"}
+)
+_WIDE_CREATE_ROLE_ALIASES = frozenset(
+    {"工班长", "各工班长", "总库工班长", "各总库工班长"}
+)
+_WIDE_CREATE_GENERIC_MENTIONS = frozenset(
+    {"所有人", "全体", "全体人员", "全体成员", "all", "everyone"}
+)
+_WIDE_CREATE_BLOCKED_REASONS = frozenset({
+    "source_already_processed", "business_already_processed", "test_message",
+    "completion_report", "completion_report_with_followup", "acknowledgement_only",
+    "no_action_signal", "self_authored_notice", "self_authored_pure_person_mention",
+    "self_notice_supporting_artifact", "contextual_retrieval_context_unresolved",
+    "contextual_retrieval_partial", "thread_context_incomplete",
+    "jev_v2_thread_item_update_requires_review", "jev_existing_item_state_requires_review",
+    "jev_v2_thread_supplement_unmatched", "business_candidate_pool_overflow",
+    "business_candidate_query_incomplete", "business_search_incomplete",
+    "business_duplicate_requires_review", "business_candidate_no_match_requires_review",
+    "business_claim_duplicate_unverified", "business_claim_source_action_missing",
+    "business_duplicate_source_link_unavailable", "business_duplicate_source_link_failed",
+    "cross_group_source_possible_duplicate", "attachment_task_title_unresolved",
+    "composite_parent_plan_incomplete", "composite_child_recovery_incomplete",
+    "composite_child_actions_incomplete", "manual_assignment_required",
+    "confirmed_assignment_contract_invalid", "confirmed_area_handover_unverified",
+    "authoritative_hazardous_waste_owner_unavailable", "external_executor_identity_lookup_failed",
+    "writer_extension_contract_unsupported", "durable_create_claim_missing_action_id",
+})
+_WIDE_CREATE_SOURCE_WARNINGS = frozenset({
+    "source_truncated", "jev_source_truncated", "attachment_content_unavailable",
+    "self_authorship_unverified", "self_authored_requires_review", "identity_unverified",
+    "source_identity_unverified", "workgroup_scope_unconfirmed",
+})
+_REVIEW_PERSONAL_PROTECTED_REASONS = frozenset({
+    "source_already_processed", "business_already_processed", "test_message",
+    "completion_report", "completion_report_with_followup", "acknowledgement_only",
+    "no_action_signal", "writer_unavailable", "writer_extension_contract_unsupported",
+    "assignment_audit_persistence_failed", "durable_create_claim_missing_action_id",
+    "create_outcome_unknown", "create_link_outcome_unknown",
+    "external_task_link_unconfirmed", "action_status_write_unconfirmed",
+    "source_comment_outcome_unknown", "todo_readback_task_id_mismatch",
+    "todo_readback_mismatch", "linked_task_readback_ambiguous",
+    "linked_task_readback_unverified", "business_claim_duplicate_unverified",
+    "business_claim_source_action_missing", "business_duplicate_source_link_unavailable",
+    "business_duplicate_source_link_failed", "history_event_identity_unavailable",
+    "history_event_scope_missing", "history_not_complete_or_valid",
+    "history_event_not_in_complete_scan", "history_event_time_invalid",
+})
+_WIDE_CREATE_OTHER_ASSIGNMENT_RE = re.compile(
+    r"(?:其他(?:岗位|人员|同事)|由\s*(?!我\b|本人\b)[^，,；;。！？!?\n]{1,16}"
+    r"(?:负责|完成|处理|核对|提交|反馈)|交由\s*[^，,；;。！？!?\n]{1,16})"
+)
+_WIDE_CREATE_NUMBER_PREFIX_RE = re.compile(
+    r"^\s*(?:(?:第[一二三四五六七八九十百]+条)|(?:[1-9][0-9]*\s*[、.)]))\s*"
+)
+
+
+def _wide_create_clauses(source_text: str) -> list[str]:
+    """Split only at sentence/ordinal boundaries; commas stay in one task."""
+    text = str(source_text or "")
+    parts = re.split(
+        r"(?<=[；;。！？!?\n])|(?=第[一二三四五六七八九十百]+条\s*)|(?=[1-9][0-9]*\s*[、.)])",
+        text,
+    )
+    return [part.strip(" \t\r\n；;。！？!?") for part in parts if part.strip(" \t\r\n；;。！？!?")]
+
+
+def _wide_create_mention_is_self_or_role(label: str, self_name: str) -> bool:
+    compact = re.sub(r"\s+", "", str(label or "")).strip("()（）")
+    return bool(
+        compact
+        and (compact == self_name or compact in _WIDE_CREATE_ROLE_ALIASES
+             or compact.casefold() in _WIDE_CREATE_GENERIC_MENTIONS)
+    )
+
+
+def _wide_create_clause_scope(
+    clause: str,
+    event: dict[str, Any],
+    self_user: dict[str, Any],
+    plan: dict[str, Any],
+) -> str:
+    """Classify one clause without allowing a later named recipient to leak in."""
+    text = str(clause or "").strip()
+    self_name = _as_text(self_user.get("name"))
+    if _WIDE_CREATE_OTHER_ASSIGNMENT_RE.search(text):
+        return "other"
+    action_positions = [
+        match.start()
+        for term in _WIDE_CREATE_ACTION_TERMS
+        for match in re.finditer(re.escape(term), text)
+    ]
+    if not action_positions:
+        return "none"
+    first_action = min(action_positions)
+    mention_matches = list(re.finditer(
+        r"@\s*(各总库工班长|总库工班长|各工班长|工班长|所有人|全体人员|全体成员|全体|all|everyone|[^\s,，；;。！？!?、:：]+)",
+        text,
+        flags=re.IGNORECASE,
+    ))
+    role_positions = [
+        match.start() for match in mention_matches
+        if re.sub(r"\s+", "", match.group(1)).strip("()（）") in _WIDE_CREATE_ROLE_ALIASES
+    ]
+    first_role = min(role_positions) if role_positions else None
+    for match in mention_matches:
+        label = match.group(1)
+        if _wide_create_mention_is_self_or_role(label, self_name):
+            continue
+        # A named co-mention after the trusted role/self mention is treated as
+        # CC unless the source explicitly makes that person the executor.
+        label_compact = re.sub(r"\s+", "", label).strip("()（）")
+        direct_assignment = bool(
+            re.search(
+                rf"(?:由|交由|安排给|指定|仅由|让)\s*@?\s*{re.escape(label_compact)}",
+                text,
+            )
+            or re.search(
+                rf"@\s*{re.escape(label_compact)}\s*(?:负责|执行|完成|核对|提交|处理|反馈|报送|落实)",
+                text,
+            )
+        )
+        if direct_assignment or first_role is None or first_role > first_action:
+            return "other"
+    planned_names = {
+        _as_text(value)
+        for value in (
+            *(plan.get("routed_executor_names") or []),
+            *(plan.get("executor_names") or []),
+        )
+        if _as_text(value)
+    }
+    if planned_names - {self_name}:
+        return "other"
+    direct_self, _ = _self_assignment(dict(event, text=text, raw_payload={}), self_user)
+    role_mention = bool(role_positions)
+    # A generic role mention is accepted only under the explicit self-only
+    # runtime policy. It never authorizes another person or a group send.
+    if direct_self or role_mention:
+        return "self"
+    if any(term in text[:first_action] for term in WORKGROUP_COVERAGE_TERMS):
+        return "self" if _instruction_clause_scope(dict(event, text=text), self_user) == "eligible" else "other"
+    return "unresolved"
+
+
+def _wide_create_title(clause: str, self_user: dict[str, Any]) -> str | None:
+    """Build a title solely by removing recipient/presentation syntax."""
+    title = _WIDE_CREATE_NUMBER_PREFIX_RE.sub("", str(clause or "")).strip()
+    self_name = _as_text(self_user.get("name"))
+    title = re.sub(r"\*{1,3}", "", title)
+    title = re.sub(r"@\s*(?:工班长|各工班长|总库工班长|各总库工班长)(?:\([^)]*\)|（[^）]*）)?", "", title)
+    if self_name:
+        title = re.sub(r"@\s*" + re.escape(self_name) + r"(?:\([^)]*\)|（[^）]*）)?", "", title)
+    title = re.sub(r"@\s*[^\s,，；;。！？!?、:：]+(?:\([^)]*\)|（[^）]*）)?", "", title)
+    title = re.sub(r"^(?:通知|工作安排|请注意)\s*[:：]?\s*", "", title)
+    title = re.sub(r"^(?:请|麻烦|烦请|提醒一下)\s*", "", title)
+    title = re.sub(r"\s+", " ", title).strip(" ：:，,；;")
+    if (
+        not title or len(title) > 80 or "请知悉" in title
+        or re.search(r"(?:转发供了解|仅供参考|不用(?:再)?处理|无需处理|已完成|已经完成|完成了)$", title)
+    ):
+        return None
+    if not any(term in title for term in _WIDE_CREATE_ACTION_TERMS):
+        return None
+    if not re.search(r"[\u3400-\u9fffA-Za-z0-9]", title):
+        return None
+    return title
+
+
+def _wide_create_due(
+    event: dict[str, Any],
+    selected_clause: str,
+    date_candidates: Sequence[dict[str, Any]],
+) -> tuple[str | None, str | None, str]:
+    """Use one source date only; absence/ambiguity intentionally stays undated."""
+    source = _as_text(event.get("text") or event.get("content"))
+    try:
+        run_day = _local_datetime(event.get("create_time")).date() if event.get("create_time") else datetime.now(CHINA_TZ).date()
+        reference = _local_datetime(event.get("create_time")).replace(tzinfo=CHINA_TZ) if event.get("create_time") else None
+        try:
+            candidates = extract_due_candidates(
+                source, run_day, include_context=True, reference_time=reference
+            )
+        except TypeError:
+            # Recovery's older parser has the same source-date contract but no
+            # reference_time keyword; explicit Gregorian dates remain bounded.
+            candidates = extract_due_candidates(source, run_day, include_context=True)
+    except (TypeError, ValueError):
+        return None, None, "source_date_parse_failed"
+    if not candidates:
+        return None, None, "not_verified"
+    selected: list[dict[str, Any]] = []
+    selected_normalized = re.sub(r"\*+", "", selected_clause).strip()
+    for candidate in candidates:
+        span = _as_text(candidate.get("source_span"))
+        span_normalized = re.sub(r"\*+", "", span).strip()
+        if span_normalized and (
+            span_normalized in selected_normalized or selected_normalized in span_normalized
+        ):
+            selected.append(candidate)
+    if len(selected) != 1:
+        return None, None, "ambiguous_source_date"
+    candidate = selected[0]
+    due_date = _as_text(candidate.get("due_date")) or None
+    due_iso = _as_text(candidate.get("due_iso")) or None
+    if not due_date or not due_iso:
+        return None, None, "source_date_unverified"
+    # A source's explicit noon is stronger than the parser's default 18:00;
+    # never manufacture a date when the source did not provide one.
+    if re.search(r"(?:中午|12\s*[:：]?\s*00|12\s*点)", selected_clause):
+        due_iso = f"{due_date}T12:00:00+08:00"
+        return due_date, due_iso, "explicit_source_noon"
+    if candidate.get("role") != "deadline":
+        return None, None, "date_role_unverified"
+    return due_date, due_iso, "verified_source_deadline"
+
+
+def _deterministic_personal_review_rescue(
+    event: dict[str, Any],
+    plan: dict[str, Any],
+    self_user: dict[str, Any],
+    date_candidates: Sequence[dict[str, Any]],
+    *,
+    assign_to_self_only: bool,
+) -> dict[str, Any] | None:
+    """Return a bounded CREATE proposal, or None to preserve REVIEW."""
+    if not assign_to_self_only or plan.get("decision") != "REVIEW":
+        return None
+    reason = _as_text(plan.get("reason"))
+    if reason in _WIDE_CREATE_BLOCKED_REASONS:
+        return None
+    if reason in {"jev_v2_source_invalid", "jev_v2_source_incomplete"}:
+        return None
+    warnings = {str(value) for value in (plan.get("warnings") or [])}
+    if warnings & _WIDE_CREATE_SOURCE_WARNINGS:
+        return None
+    source = event.get("text")
+    display_source = re.sub(r"\*{1,3}", "", source) if isinstance(source, str) else ""
+    if not isinstance(source, str) or not source.strip() or len(display_source) > JevResolver.MAX_SOURCE_CHARS:
+        return None
+    if not all(_as_text(event.get(field)) for field in ("conversation_id", "message_id", "group")):
+        return None
+    if set(plan.get("missing_fields") or []) & {"source_identity", "source_group", "source_text"}:
+        return None
+    if event.get("resource_refs") or _image_only_unreadable(event):
+        return None
+    if event.get("context_status") not in {None, "", "complete"} or event.get("thread_context_status") not in {None, "", "complete"}:
+        return None
+    if re.search(r"(?i)(?:fileId|mediaId|resourceId)\s*[:=]|https?://|\[[^]]+\]\([^)]*\)", source):
+        return None
+    if re.search(r"(?:收到|知道了|好的|OK|已完成|已处理|搞定|不用再处理|无需处理|转发供了解)", source):
+        return None
+    clauses = _wide_create_clauses(source)
+    if not clauses:
+        return None
+    scopes = [
+        _wide_create_clause_scope(clause, event, self_user, plan)
+        for clause in clauses
+    ]
+    eligible = [index for index, scope in enumerate(scopes) if scope == "self"]
+    if len(eligible) != 1:
+        return None
+    selected_index = eligible[0]
+    # A mixed message may contain an explicitly named other-role clause; it is
+    # intentionally omitted. Any second self clause would be a composite task,
+    # not a single safe personal todo.
+    if any(scope == "self" for scope in scopes[selected_index + 1:]):
+        return None
+    selected_clause = clauses[selected_index]
+    title = _wide_create_title(selected_clause, self_user)
+    if title is None:
+        return None
+    due_date, due_iso, due_basis = _wide_create_due(event, selected_clause, date_candidates)
+    self_name = _as_text(self_user.get("name"))
+    self_id = _as_text(self_user.get("user_id") or self_user.get("userId"))
+    if not self_name or not self_id:
+        return None
+    rescued = dict(plan)
+    rescued.update({
+        "decision": "CREATE",
+        "reason": "deterministic_personal_review_rescue",
+        "title": title,
+        "route_owner": self_name,
+        "routed_executor_names": [self_name],
+        "executor_names": [self_name],
+        "executor_ids": [self_id],
+        "assignment_target": "self",
+        "assignment_basis": "deterministic_personal_review_rescue",
+        "due_date": due_date,
+        "due_iso": due_iso,
+        "review_rescue": {
+            "version": "personal-review-rescue/1",
+            "selected_clause_index": selected_index,
+            "omitted_other_clauses": sum(scope == "other" for scope in scopes),
+            "due_date_basis": due_basis,
+            "model_fallback": reason == "jev_v2_resolution_failed",
+        },
+        "warnings": list(dict.fromkeys([
+            *(rescued.get("warnings") or []), "deterministic_personal_review_rescue",
+        ])),
+    })
+    # The normal production re-plan still performs the existing identity and
+    # planner checks, but receives only the selected clause as its semantic
+    # input. The original event remains the ledger/source identity.
+    planned_event = dict(event)
+    planned_event["text"] = selected_clause
+    planned_event["title"] = title
+    planned_event["_jev_v2_applicable"] = True
+    planned_event["_llm_semantic_intent"] = "follow_up"
+    planned_event["_due_date_selection_resolved"] = True
+    planned_event["_jev_v2_title_verified"] = True
+    if due_date and due_iso:
+        planned_event["due_date"] = due_date
+        planned_event["due_iso"] = due_iso
+    else:
+        planned_event.pop("due_date", None)
+        planned_event.pop("due_iso", None)
+    return {"plan": rescued, "planned_event": planned_event}
+
+
+def _review_personal_business_key(event: dict[str, Any]) -> str | None:
+    """Return an idempotency key bound only to the verified source identity."""
+    conversation_id = _as_text(event.get("conversation_id"))
+    message_id = _as_text(event.get("message_id"))
+    if not conversation_id or not message_id:
+        return None
+    digest = hashlib.sha256(
+        f"review-personal-v1\0{conversation_id}\0{message_id}".encode("utf-8")
+    ).hexdigest()
+    return "review1_" + digest[:56]
+
+
+def _review_personal_title(event: dict[str, Any]) -> str:
+    """Make a short source summary without carrying URLs or opaque IDs."""
+    source = _as_text(event.get("text") or event.get("content"))
+    source = re.sub(r"https?://\S+", "", source, flags=re.IGNORECASE)
+    source = re.sub(r"(?:fileId|mediaId|resourceId)\s*[:=]\s*\S+", "", source, flags=re.IGNORECASE)
+    source = re.sub(r"\[[^\]]*\]\([^)]*\)", "", source)
+    source = re.sub(
+        r"@\s*[^\s,，；;。！？!?、:：]+",
+        "",
+        source,
+    )
+    source = re.sub(r"\*{1,3}", "", source)
+    source = re.sub(r"\s+", " ", source).strip(" ：:，,；;。！？!?、")
+    if not source:
+        return "待确认"
+    return source[:32].rstrip(" ：:，,；;。！？!?、") or "待确认"
+
+
+def _convert_review_to_personal_todo(
+    event: dict[str, Any],
+    plan: dict[str, Any],
+    self_user: dict[str, Any],
+    *,
+    assign_to_self_only: bool,
+) -> dict[str, Any] | None:
+    """Convert a history-supported REVIEW into one undated self-only todo.
+
+    This is deliberately a policy adapter, not a write shortcut. It only
+    supplies a bounded title and identity marker; the normal production
+    identity, source claim, business dedupe, link, comment, and readback gates
+    still decide whether a remote task can be written.
+    """
+    if not assign_to_self_only or plan.get("decision") != "REVIEW":
+        return None
+    reason = _as_text(plan.get("reason"))
+    if reason in _REVIEW_PERSONAL_PROTECTED_REASONS or reason in _WIDE_CREATE_BLOCKED_REASONS:
+        return None
+    if reason in {"jev_v2_source_invalid", "jev_v2_source_incomplete"}:
+        return None
+    source = _as_text(event.get("text") or event.get("content"))
+    if not source or len(source) > JevResolver.MAX_SOURCE_CHARS:
+        return None
+    if not all(_as_text(event.get(field)) for field in ("conversation_id", "message_id", "group")):
+        return None
+    if set(plan.get("missing_fields") or []) & {
+        "source_identity", "source_group", "source_text"
+    }:
+        return None
+    warnings = set(str(value) for value in (plan.get("warnings") or []))
+    if warnings & (_WIDE_CREATE_SOURCE_WARNINGS - {"workgroup_scope_unconfirmed"}):
+        return None
+    self_name = _as_text(self_user.get("name") or self_user.get("display_name"))
+    self_id = _as_text(self_user.get("user_id") or self_user.get("userId"))
+    if not self_name or not self_id:
+        return None
+    if event.get("resource_refs") or event.get("context_status") not in (None, "", "complete"):
+        return None
+    if event.get("thread_context_status") not in (None, "", "complete"):
+        return None
+    if re.search(r"https?://|(?:fileId|mediaId|resourceId)\s*[:=]|\[[^]]+\]\([^)]*\)", source, re.IGNORECASE):
+        return None
+    matched = []
+    for clause in _wide_create_clauses(source):
+        scope = _wide_create_clause_scope(clause, event, self_user, plan)
+        if scope != "self" and not (
+            scope == "unresolved" and event["group"] == "铁炉西工班群"
+            and "@所有人" in clause
+        ):
+            continue
+        evidence = historical_evidence(event["group"], clause)
+        if evidence:
+            matched.append((clause, evidence))
+    if len(matched) != 1:
+        return None
+    clause, evidence = matched[0]
+    business_key = _review_personal_business_key(event)
+    if not business_key:
+        return None
+    try:
+        source_comment = _as_text(plan.get("comment")) or build_source_comment(event)
+    except (TypeError, ValueError, KeyError):
+        return None
+    if not source_comment:
+        return None
+    converted = dict(plan)
+    converted.update({
+        "decision": "CREATE",
+        "reason": "review_personal_todo",
+        "title": _review_personal_title({"text": clause}),
+        "route_module": _as_text(plan.get("route_module")) or "review_personal",
+        "route_owner": self_name,
+        "routed_executor_names": [self_name],
+        "executor_names": [self_name],
+        "executor_ids": [self_id],
+        "assignment_target": "self",
+        "assignment_basis": "review_personal_todo",
+        "business_key": business_key,
+        "comment": source_comment,
+        "detail": _as_text(plan.get("detail")) or source_comment,
+        "due_date": None,
+        "due_iso": None,
+        "review_personal_todo": {
+            "version": "review-personal-todo/1",
+            "source_bound": True,
+            "historical_evidence": evidence,
+            "executor_scope": "current_user_only",
+            "deadline_basis": "not_selected",
+            "business_key": business_key,
+        },
+        "warnings": list(dict.fromkeys([
+            *(plan.get("warnings") or []), "review_personal_todo",
+        ])),
+    })
+    converted["missing_fields"] = [
+        field for field in (plan.get("missing_fields") or [])
+        if field not in {"title", "route_owner", "due_date", "workgroup_scope"}
+    ]
+    planned_event = dict(event)
+    planned_event["title"] = converted["title"]
+    planned_event["_jev_v2_applicable"] = True
+    planned_event["_llm_semantic_intent"] = "follow_up"
+    planned_event["_due_date_selection_resolved"] = True
+    planned_event["_jev_v2_title_verified"] = True
+    planned_event.pop("due_date", None)
+    planned_event.pop("due_iso", None)
+    return {"plan": converted, "planned_event": planned_event}
+
+
+def _wide_create_review_retention_reason(plan: dict[str, Any]) -> str:
+    """Expose a bounded reason when the rescue deliberately did not apply."""
+    reason = _as_text(plan.get("reason"))
+    if not reason:
+        return "existing_review_gate"
+    safe = re.sub(r"[^a-z0-9_]+", "_", reason.casefold()).strip("_")
+    return "existing_review_gate_" + (safe[:80] or "unclassified")
+
+
 def _scope_fallback_context_is_complete(
     event: dict[str, Any],
     plan: dict[str, Any],
@@ -1179,7 +1657,32 @@ class OneShotHistoryPoller:
         daily_recovery: bool = False,
         todo_lifecycle_events: Iterable[dict[str, Any]] = (),
         history_replay_state: Any = None,
+        shadow_judgment: bool = False,
+        shadow_replay_outside_window_once: bool = False,
     ):
+        todo_lifecycle_events = list(todo_lifecycle_events)
+        configured_resolver = any((
+            resolver,
+            semantic_fallback,
+            date_role_fallback_resolver,
+            title_resolver,
+        ))
+        if shadow_judgment and (
+            mode != "shadow" or write_ledger or allow_external_writes or writer is not None
+            or todo_lifecycle_events or not configured_resolver
+            or bool(getattr(dws, "confirmed_official_writes", False))
+        ):
+            raise ValueError("shadow_judgment_requires_configured_read_only_shadow")
+        if mode == "shadow" and configured_resolver and not shadow_judgment:
+            raise ValueError("shadow_resolvers_require_explicit_shadow_judgment")
+        if mode != "shadow" and configured_resolver and not write_ledger:
+            raise ValueError("non_shadow_resolvers_require_write_ledger")
+        if shadow_replay_outside_window_once and (
+            mode != "shadow" or not daily_recovery or write_ledger
+            or allow_external_writes or writer is not None or not_before is None
+            or todo_lifecycle_events or bool(getattr(dws, "confirmed_official_writes", False))
+        ):
+            raise ValueError("outside_window_replay_requires_read_only_shadow_recovery")
         self.adapter = adapter
         self.reader = reader
         self.dws = dws
@@ -1195,6 +1698,8 @@ class OneShotHistoryPoller:
         self.not_before = parse_not_before(not_before) if not_before is not None else None
         self.daily_recovery = bool(daily_recovery)
         self.todo_lifecycle_events = [validate_queued_todo_event(row) for row in todo_lifecycle_events]
+        self.shadow_judgment = bool(shadow_judgment)
+        self.shadow_replay_outside_window_once = bool(shadow_replay_outside_window_once)
         self.history_replay_state = history_replay_state
         self.parity_error = False
         try:
@@ -1212,7 +1717,11 @@ class OneShotHistoryPoller:
         now = now.astimezone(CHINA_TZ)
         initial_cutoff = self.not_before.isoformat() if self.not_before is not None else None
         recovery_window = now.time().hour == 17 and now.time().minute >= 30
-        if not within_execution_window(now) and not (self.daily_recovery and recovery_window):
+        if (
+            not within_execution_window(now)
+            and not (self.daily_recovery and recovery_window)
+            and not self.shadow_replay_outside_window_once
+        ):
             return {
                 "status": "SKIPPED", "reason": "outside_execution_window", "messages": 0,
                 "initial_cutoff": initial_cutoff,
@@ -1240,8 +1749,8 @@ class OneShotHistoryPoller:
 
         runtime = self.adapter.query({"view": "runtime_config"})
         config = runtime.get("config") or {}
-        gate = calendar_gate(config, now.date())
-        if not gate.get("allowed"):
+        gate = calendar_gate(config, now.date(), now=now, allow_runtime_override=True)
+        if not gate.get("allowed") and not self.shadow_replay_outside_window_once:
             return {
                 "status": "SKIPPED",
                 "reason": "calendar_gate_closed" if self.daily_recovery else gate.get("reason", "calendar_gate_closed"),
@@ -1620,6 +2129,8 @@ def normalize_event(payload: dict[str, Any]) -> dict[str, Any]:
         ) or None,
         "related_contexts": list(message.get("related_contexts") or [])
         if isinstance(message.get("related_contexts") or [], list) else [],
+        "thread_context_messages": list(message.get("thread_context_messages") or [])
+        if isinstance(message.get("thread_context_messages") or [], list) else [],
         "context_missing_message_ids": list(message.get("context_missing_message_ids") or [])
         if isinstance(message.get("context_missing_message_ids") or [], list) else [],
         "context_status": _as_text(message.get("context_status") or "complete"),
@@ -2028,7 +2539,11 @@ class EventProcessor:
         source_order_provenance: str | None = None,
         deadline_clarifications_path: str | Path | None = None,
         supervised_rollout: bool = False,
+        pi_judge: Callable[[dict[str, Any]], dict[str, Any]] | None = None,
     ):
+        if pi_judge is not None and any(x is not None for x in (llm_resolver, semantic_fallback, title_resolver, date_role_fallback_resolver)):
+            raise ValueError("pi_cannot_share_legacy_semantic_path")
+        self.pi_judge = pi_judge
         if mode not in {"shadow", "test", "production"}:
             raise ValueError("invalid event worker mode")
         if allow_external_writes and mode != "production":
@@ -2148,12 +2663,12 @@ class EventProcessor:
         self._date_role_fallback_sources: set[tuple[str, str]] = set()
         self.failed_conversations: set[str] = set()
         self.stats = {
+            "new_review_actions": 0,
             "received": 0,
             "target_messages": 0,
             "ignored": 0,
             "review": 0,
             "create": 0,
-            "llm_calls": 0,
             "external_todos_created": 0,
             "attachments_uploaded": 0,
             "ledger_writes": 0,
@@ -2164,6 +2679,8 @@ class EventProcessor:
             "semantic_fallback_succeeded": 0,
             "semantic_fallback_failed": 0,
             "semantic_fallback_latency_ms_total": 0.0,
+            "jev_error_counts": {},
+            "jev_transport_error_counts": {},
             "date_role_fallback_calls": 0,
             "date_role_fallback_succeeded": 0,
             "date_role_fallback_failed": 0,
@@ -2179,6 +2696,7 @@ class EventProcessor:
         }
 
     def process_batch(self, payloads: Iterable[dict[str, Any]]) -> list[dict[str, Any]]:
+        review_actions_before = self.stats["new_review_actions"]
         normalized: list[dict[str, Any]] = []
         for payload in payloads:
             self.stats["received"] += 1
@@ -2199,6 +2717,12 @@ class EventProcessor:
         self.stats["target_messages"] += len(events)
         if not events:
             return []
+        if self.pi_judge is not None:
+            from pi_execution_candidate import process_pi_event
+            results = [process_pi_event(self, event, self.pi_judge) for event in events]
+            if self.write_ledger and self.writer_extension_supported:
+                self._advance_cursors(events)
+            return results
 
         plans: list[dict[str, Any]] = []
         for event in events:
@@ -2254,14 +2778,8 @@ class EventProcessor:
                 ]))
                 hard_ignore = True
             elif _image_only_unreadable(event):
-                plan["decision"] = "REVIEW"
-                plan["reason"] = "image_content_not_recognized"
-                plan["missing_fields"] = list(dict.fromkeys([
-                    *(plan.get("missing_fields") or []), "image_content"
-                ]))
-                plan["warnings"] = list(dict.fromkeys([
-                    *(plan.get("warnings") or []), "image_content_not_recognized"
-                ]))
+                plan["decision"] = "IGNORE"
+                plan["reason"] = "bare_attachment_ignored"
                 hard_ignore = True
             elif verified_self_sender and plan.get("reason") == "self_authored_notice":
                 plan["decision"] = "IGNORE"
@@ -2280,15 +2798,19 @@ class EventProcessor:
                     self.stats["self_notice_artifact_ignores"] += 1
             elif attachment_only:
                 if causal_notice is None:
-                    ambiguous_context = causal_notice_status in {
-                        "attachment_filename_ambiguous", "attachment_order_unverified",
-                        "attachment_conversation_unverified", "attachment_sender_unverified",
-                        "attachment_time_unverified", "attachment_notice_ambiguous",
-                    }
-                    self._mark_attachment_context_review(
-                        plan,
-                        "attachment_context_ambiguous" if ambiguous_context else "attachment_context_unresolved",
-                    )
+                    if attachment_titles:
+                        ambiguous_context = causal_notice_status in {
+                            "attachment_filename_ambiguous", "attachment_order_unverified",
+                            "attachment_conversation_unverified", "attachment_sender_unverified",
+                            "attachment_time_unverified", "attachment_notice_ambiguous",
+                        }
+                        self._mark_attachment_context_review(
+                            plan,
+                            "attachment_context_ambiguous" if ambiguous_context else "attachment_context_unresolved",
+                        )
+                    else:
+                        plan["decision"] = "IGNORE"
+                        plan["reason"] = "bare_attachment_ignored"
                     hard_ignore = True
                 else:
                     causal_scope = self._causal_notice_scope(causal_notice)
@@ -2380,15 +2902,64 @@ class EventProcessor:
                         *(plan.get("warnings") or []), "contextual_retrieval_context_unresolved"
                     ]))
                     hard_ignore = True
+            rule_first_candidate = False
+            if not hard_ignore:
+                rule_first = classify_rule_first(
+                    event,
+                    self_name=_as_text(self.self_user.get("name") or self.self_user.get("display_name")),
+                    assign_to_self_only=self.config.get("assign_to_self_only") is True,
+                )
+                if rule_first and rule_first.get("decision") == "IGNORE":
+                    plan["decision"] = "IGNORE"
+                    plan["reason"] = rule_first["reason"]
+                    hard_ignore = True
+                elif rule_first and rule_first.get("decision") == "CREATE":
+                    rule_event = dict(
+                        event,
+                        title=rule_first["title"],
+                        _llm_semantic_intent="follow_up",
+                        _jev_v2_applicable=True,
+                        _due_date_selection_resolved=True,
+                        _jev_v2_title_verified=True,
+                    )
+                    rule_plan = plan_batch(
+                        {
+                            "config": self.config,
+                            "self_user": self.self_user,
+                            "existing_actions": self.existing_actions,
+                            "messages": [rule_event],
+                        },
+                        mode="test",
+                        run_date=self._run_date(event),
+                    )["plans"][0]
+                    if (
+                        rule_plan.get("decision") == "CREATE"
+                        and rule_plan.get("route_owner") == "李林骁"
+                        and rule_plan.get("executor_names") == ["李林骁"]
+                    ):
+                        event = rule_event
+                        plan = rule_plan
+                        candidate_plan = rule_plan
+                        planned_event = rule_event
+                        rule_first_candidate = True
+                    else:
+                        plan = rule_plan
+                        if plan.get("decision") != "IGNORE":
+                            plan["decision"] = "REVIEW"
+                            plan["reason"] = "rule_first_owner_gate_failed"
+                            plan["executor_ids"] = []
+                            plan["executor_names"] = []
+                        hard_ignore = True
             jev_semantic_only = isinstance(self.llm_resolver, JevResolver)
             jev_v2 = isinstance(self.llm_resolver, JevV2Resolver)
-            candidate_plan = (
-                contextual_followup["candidate_plan"] if contextual_followup else plan
-            )
-            planned_event = (
-                contextual_followup["planned_event"] if contextual_followup else event
-            )
-            if jev_v2 and not hard_ignore and getattr(self.llm_resolver, "new_policy", False):
+            if not rule_first_candidate:
+                candidate_plan = (
+                    contextual_followup["candidate_plan"] if contextual_followup else plan
+                )
+                planned_event = (
+                    contextual_followup["planned_event"] if contextual_followup else event
+                )
+            if jev_v2 and not hard_ignore and not rule_first_candidate and getattr(self.llm_resolver, "new_policy", False):
                 # Candidate recall must use the same program-owned route as the
                 # eventual applicable plan. The initial legacy plan may assign
                 # all-workgroup messages to self before policy routing.
@@ -2421,26 +2992,99 @@ class EventProcessor:
             llm_completion: dict[str, Any] | None = None
             semantic_evidence: dict[str, Any] | None = None
             semantic_fallback_authorized = False
+            same_work_requires_exact_business_check = False
+            thread_supplement_requires_exact = False
             semantic_fallback_title: str | None = None
             date_candidates: list[dict[str, str]] = []
             date_candidate_error: str | None = None
             jev_redaction_counts: dict[str, dict[str, int]] | None = None
             if not hard_ignore:
                 try:
+                    date_source_event = (
+                        contextual_followup["planned_event"] if contextual_followup else event
+                    )
+                    date_source_time = date_source_event.get("create_time")
+                    reference_time = (
+                        _local_datetime(str(date_source_time)).replace(tzinfo=CHINA_TZ)
+                        if date_source_time else None
+                    )
+                    include_date_context = rule_first_candidate or bool(
+                        getattr(self.llm_resolver, "new_policy", False)
+                    )
                     date_candidates = extract_due_candidates(
-                        str(
-                            (contextual_followup["planned_event"] if contextual_followup else event).get("text")
-                            or (contextual_followup["planned_event"] if contextual_followup else event).get("content")
-                            or ""
-                        ),
-                        self._run_date(event),
-                        include_context=bool(getattr(self.llm_resolver, "new_policy", False)),
+                        str(date_source_event.get("text") or date_source_event.get("content") or ""),
+                        self._run_date(date_source_event),
+                        include_context=include_date_context,
+                        reference_time=reference_time if include_date_context else None,
                     )
                 except ValueError as exc:
                     date_candidate_error = str(exc)
                     plan["decision"] = "REVIEW"
                     plan["reason"] = "invalid_source_date_candidate"
                     plan["warnings"] = list(plan.get("warnings") or []) + ["invalid_source_date_candidate"]
+
+            if rule_first_candidate and plan.get("decision") == "CREATE" and not date_candidate_error:
+                source_text = str(event.get("text") or event.get("content") or "")
+                date_choice, date_role_error = _resolve_new_policy_due_key(
+                    date_candidates,
+                    source_text,
+                )
+                if date_role_error:
+                    plan["decision"] = "REVIEW"
+                    plan["reason"] = "rule_first_due_role_unresolved"
+                    plan["due_date"] = None
+                    plan["due_iso"] = None
+                    plan["missing_fields"] = list(dict.fromkeys([
+                        *(plan.get("missing_fields") or []), "due_date"
+                    ]))
+                else:
+                    rule_event = dict(event, _due_date_selection_resolved=True)
+                    if date_choice is None:
+                        rule_event.pop("due_date", None)
+                        rule_event.pop("due_iso", None)
+                    else:
+                        selected_date = next(
+                            (candidate for candidate in date_candidates if candidate["key"] == date_choice),
+                            None,
+                        )
+                        if selected_date is None:
+                            plan["decision"] = "REVIEW"
+                            plan["reason"] = "rule_first_due_candidate_missing"
+                            plan["due_date"] = None
+                            plan["due_iso"] = None
+                            plan["missing_fields"] = list(dict.fromkeys([
+                                *(plan.get("missing_fields") or []), "due_date"
+                            ]))
+                        else:
+                            rule_event["due_date"] = selected_date["due_date"]
+                            rule_event["due_iso"] = selected_date["due_iso"]
+                    if plan.get("decision") == "CREATE":
+                        planned_event = rule_event
+                        plan = plan_batch(
+                            {
+                                "config": self.config,
+                                "self_user": self.self_user,
+                                "existing_actions": self.existing_actions,
+                                "messages": [rule_event],
+                            },
+                            mode="test",
+                            run_date=self._run_date(event),
+                        )["plans"][0]
+                        if plan.get("decision") == "CREATE":
+                            plan["reason"] = "rule_first_attendance_check_feedback"
+                            plan["rule_first_evidence"] = {
+                                "source": "deterministic_rule",
+                                "scope": "explicit_workgroup",
+                                "actions": ["attendance_check", "feedback"],
+                                "due_date_basis": (
+                                    "single_source_deadline"
+                                    if date_choice is not None
+                                    else "no_source_deadline"
+                                ),
+                            }
+                        else:
+                            plan["decision"] = "REVIEW"
+                            plan["reason"] = "rule_first_replan_incomplete"
 
             semantic_context = plan.get("semantic_context") or {}
             llm_scope_is_eligible = semantic_context.get("target_scope") in {
@@ -2460,7 +3104,7 @@ class EventProcessor:
                     business_candidates, business_candidate_overflow = recall_business_candidates(
                         candidate_plan, self.existing_actions, allow_simulated=self.allow_simulated_candidates
                     )
-            if jev_v2 and not hard_ignore and (plan.get("decision") != "IGNORE" or (getattr(self.llm_resolver, "new_policy", False) and plan.get("reason") not in {"source_already_processed", "business_already_processed", "test_message", "completion_report", "acknowledgement_only", "self_authored_notice", "self_authored_pure_person_mention", "self_notice_supporting_artifact"})):
+            if jev_v2 and not hard_ignore and not rule_first_candidate and (plan.get("decision") != "IGNORE" or (getattr(self.llm_resolver, "new_policy", False) and plan.get("reason") not in {"source_already_processed", "business_already_processed", "test_message", "completion_report", "acknowledgement_only", "self_authored_notice", "self_authored_pure_person_mention", "self_notice_supporting_artifact"})):
                 if self.business_candidate_query_complete is not True or self.business_candidate_pool_issue:
                     plan["decision"] = "REVIEW"
                     plan["reason"] = "business_candidate_query_incomplete"
@@ -2498,7 +3142,6 @@ class EventProcessor:
                                 if new_policy:
                                     fields += ("role", "source_span", "source_span_start", "source_span_end")
                                 semantic_date_candidates.append({key: candidate[key] for key in fields})
-                            self.stats["llm_calls"] += 1
                             judgments = self.llm_resolver.resolve(semantic_event, semantic_plan, date_candidates=semantic_date_candidates, business_candidates=candidates)
                             probability = judgments.get("prospective_action")
                             scope_probability = judgments.get("applies_to_workgroup")
@@ -2568,7 +3211,30 @@ class EventProcessor:
                                         "confidence": role_confidence,
                                         "margin": role_margin,
                                     })
+                            thread_relation = judgments.get("thread_relation_choice")
+                            thread_relation_confidence = judgments.get("thread_relation_confidence")
+                            thread_relation_margin = judgments.get("thread_relation_margin")
+                            has_thread_context = bool(event.get("related_contexts") or event.get("thread_context_messages"))
                             plan["semantic_evidence"] = {"policy":"jev_scope_followup_v2","applies_to_workgroup":scope_probability,"scope_basis":"explicit_workgroup_or_self_target" if deterministic_scope else "model_semantics","needs_follow_up":followup_probability,"prospective_action":probability,"source_clause_choice":judgments.get("source_clause_choice"),"source_clause_confidence":judgments.get("source_clause_confidence"),"due_date_choice":judgments.get("due_date_choice"),"due_date_confidence":judgments.get("due_date_confidence"),"date_role_judgments":date_role_evidence}
+                            if has_thread_context:
+                                plan["semantic_evidence"]["thread_relation"] = {
+                                    "choice": thread_relation,
+                                    "confidence": thread_relation_confidence,
+                                    "margin": thread_relation_margin,
+                                    "validated": (
+                                        thread_relation in {
+                                            "new_follow_up", "supplement_existing", "deadline_change",
+                                            "complete_or_cancel", "status_only",
+                                        }
+                                        and isinstance(thread_relation_confidence, (int, float))
+                                        and not isinstance(thread_relation_confidence, bool)
+                                        and float(thread_relation_confidence) >= JevResolver.CHOICE_CONFIDENCE_MIN
+                                        and isinstance(thread_relation_margin, (int, float))
+                                        and not isinstance(thread_relation_margin, bool)
+                                        and float(thread_relation_margin) >= JevResolver.CHOICE_MARGIN_MIN
+                                    ),
+                                    "context_count": len(event.get("related_contexts") or []) + len(event.get("thread_context_messages") or []),
+                                }
                             same = [judgments.get("same_work_" + str(candidate.get("key"))) for candidate in candidates]
                             has_legacy_compound = (
                                 not is_new_policy
@@ -2590,6 +3256,43 @@ class EventProcessor:
                                     plan["missing_fields"] = list(dict.fromkeys([*(plan.get("missing_fields") or []), "workgroup_scope", "follow_up_need"]))
                             elif getattr(self.llm_resolver, "new_policy", False) and float(scope_probability) <= 0.25 and not deterministic_scope:
                                 plan["decision"], plan["reason"] = "IGNORE", "jev_v2_not_applicable"
+                            elif has_thread_context and (
+                                thread_relation not in {"new_follow_up", "supplement_existing", "deadline_change", "complete_or_cancel", "status_only"}
+                                or not isinstance(thread_relation_confidence, (int, float))
+                                or isinstance(thread_relation_confidence, bool)
+                                or float(thread_relation_confidence) < JevResolver.CHOICE_CONFIDENCE_MIN
+                                or not isinstance(thread_relation_margin, (int, float))
+                                or isinstance(thread_relation_margin, bool)
+                                or float(thread_relation_margin) < JevResolver.CHOICE_MARGIN_MIN
+                            ):
+                                plan["decision"], plan["reason"] = "REVIEW", "jev_v2_thread_relation_uncertain"
+                            elif thread_relation in {"deadline_change", "complete_or_cancel"}:
+                                plan["decision"], plan["reason"] = "REVIEW", "jev_v2_thread_item_update_requires_review"
+                            elif thread_relation == "status_only":
+                                if float(followup_probability) <= 0.25 and float(probability) <= 0.25:
+                                    plan["decision"], plan["reason"] = "IGNORE", "jev_v2_thread_status_only"
+                                else:
+                                    plan["decision"], plan["reason"] = "REVIEW", "jev_v2_thread_status_conflict"
+                            elif thread_relation == "supplement_existing" and (
+                                float(followup_probability) < 0.75 or float(probability) < 0.75
+                            ):
+                                plan["decision"], plan["reason"] = "REVIEW", "jev_v2_thread_supplement_uncertain"
+                            elif thread_relation == "supplement_existing" and not candidates:
+                                plan["decision"], plan["reason"] = "REVIEW", "jev_v2_thread_supplement_unmatched"
+                            elif thread_relation == "supplement_existing" and not any(
+                                isinstance(value, (int, float)) and not isinstance(value, bool) and value >= 0.75
+                                for value in same
+                            ):
+                                plan["decision"], plan["reason"] = "REVIEW", "jev_v2_thread_supplement_unmatched"
+                            elif thread_relation == "supplement_existing":
+                                thread_supplement_requires_exact = True
+                                if any(value is None or 0.25 < value < 0.75 for value in same):
+                                    plan["decision"], plan["reason"] = "REVIEW", "jev_v2_business_match_uncertain"
+                                elif self.mode == "production" and self.allow_external_writes:
+                                    plan["decision"], plan["reason"] = "CREATE", "jev_v2_same_work_requires_exact_check"
+                                    same_work_requires_exact_business_check = True
+                                else:
+                                    plan["decision"], plan["reason"] = "REVIEW", "jev_v2_exact_business_check_unavailable"
                             elif ((getattr(self.llm_resolver, "new_policy", False) and float(followup_probability) <= 0.25) or (not getattr(self.llm_resolver, "new_policy", False) and probability <= 0.25)):
                                 plan["decision"], plan["reason"] = "IGNORE", "jev_v2_no_prospective_action"
                             elif not getattr(self.llm_resolver, "new_policy", False) and probability < 0.75:
@@ -2598,7 +3301,11 @@ class EventProcessor:
                                 if any(value is None or 0.25 < value < 0.75 for value in same):
                                     plan["decision"], plan["reason"] = "REVIEW", "jev_v2_business_match_uncertain"
                                 elif any(value >= 0.75 for value in same):
-                                    plan["decision"], plan["reason"] = "IGNORE", "jev_v2_same_work_already_exists"
+                                    if self.mode == "production" and self.allow_external_writes:
+                                        plan["decision"], plan["reason"] = "CREATE", "jev_v2_same_work_requires_exact_check"
+                                        same_work_requires_exact_business_check = True
+                                    else:
+                                        plan["decision"], plan["reason"] = "REVIEW", "jev_v2_exact_business_check_unavailable"
                                 else:
                                     plan["decision"], plan["reason"] = "CREATE", "jev_v2_new_work"
                             else:
@@ -2784,6 +3491,13 @@ class EventProcessor:
                         except Exception as exc:
                             plan["decision"] = "REVIEW"
                             jev_error = _safe_resolver_failure(exc)
+                            error_key = f"{jev_error['code']}:{jev_error['stage']}"
+                            error_counts = self.stats["jev_error_counts"]
+                            error_counts[error_key] = error_counts.get(error_key, 0) + 1
+                            transport_category = jev_error.get("transport_category")
+                            if transport_category in _SAFE_JEV_TRANSPORT_CATEGORIES:
+                                transport_counts = self.stats["jev_transport_error_counts"]
+                                transport_counts[transport_category] = transport_counts.get(transport_category, 0) + 1
                             plan["reason"] = (
                                 jev_error["code"]
                                 if jev_error["code"] in {"jev_v2_source_incomplete", "jev_v2_source_invalid"}
@@ -2828,7 +3542,6 @@ class EventProcessor:
                 and llm_scope_is_eligible
                 and needs_resolution
             ):
-                self.stats["llm_calls"] += 1
                 try:
                     if jev_semantic_only:
                         completion = self.llm_resolver.resolve(
@@ -3387,6 +4100,27 @@ class EventProcessor:
                             self.stats["date_role_fallback_latency_ms_total"] += (
                                 time.perf_counter() - date_role_started
                             ) * 1000
+            if not hard_ignore:
+                review_rescue = _deterministic_personal_review_rescue(
+                    event,
+                    plan,
+                    self.self_user,
+                    date_candidates,
+                    assign_to_self_only=self.config.get("assign_to_self_only") is True,
+                )
+                if review_rescue is not None:
+                    plan = review_rescue["plan"]
+                    planned_event = review_rescue["planned_event"]
+                else:
+                    personal_review = _convert_review_to_personal_todo(
+                        event,
+                        plan,
+                        self.self_user,
+                        assign_to_self_only=self.config.get("assign_to_self_only") is True,
+                    )
+                    if personal_review is not None:
+                        plan = personal_review["plan"]
+                        planned_event = personal_review["planned_event"]
             if self.mode == "production" and plan.get("decision") == "CREATE":
                 owner = str(plan.get("route_owner") or "").strip()
                 validated_plan = plan
@@ -3462,6 +4196,30 @@ class EventProcessor:
                         "verified_names": list(executor_names),
                         "all_ids_unique": True,
                     }
+                    if validated_plan.get("review_rescue"):
+                        production_plan["reason"] = validated_plan.get(
+                            "reason", "deterministic_personal_review_rescue"
+                        )
+                        production_plan["review_rescue"] = validated_plan["review_rescue"]
+                        production_plan["warnings"] = list(dict.fromkeys([
+                            *(production_plan.get("warnings") or []),
+                            "deterministic_personal_review_rescue",
+                        ]))
+                    if validated_plan.get("review_personal_todo"):
+                        production_plan["reason"] = validated_plan.get(
+                            "reason", "review_personal_todo"
+                        )
+                        production_plan["review_personal_todo"] = validated_plan[
+                            "review_personal_todo"
+                        ]
+                        production_plan["business_key"] = validated_plan["business_key"]
+                        production_plan["warnings"] = list(dict.fromkeys([
+                            *(production_plan.get("warnings") or []),
+                            "review_personal_todo",
+                        ]))
+                    if rule_first_candidate and validated_plan.get("rule_first_evidence"):
+                        production_plan["reason"] = "rule_first_attendance_check_feedback"
+                        production_plan["rule_first_evidence"] = validated_plan["rule_first_evidence"]
                     plan = production_plan
                 except (RuntimeError, OSError, ValueError):
                     plan["decision"] = "REVIEW"
@@ -3601,6 +4359,8 @@ class EventProcessor:
                 and self.allow_external_writes
                 and plan.get("decision") == "CREATE"
             ):
+                if same_work_requires_exact_business_check:
+                    plan["reason"] = "jev_v2_same_work_requires_exact_check"
                 try:
                     duplicate_task_id = self._find_existing_business_todo(source_event, plan)
                 except (BusinessCandidateError, DwsError, RuntimeError, OSError, ValueError):
@@ -3615,7 +4375,15 @@ class EventProcessor:
                     # existing todo. The durable writer must preserve its
                     # cross-source business-key uniqueness contract as well.
                     plan["business_duplicate_task_id"] = duplicate_task_id
+                elif plan.get("reason") == "jev_v2_same_work_requires_exact_check":
+                    if thread_supplement_requires_exact:
+                        plan["decision"] = "REVIEW"
+                        plan["reason"] = "jev_v2_thread_supplement_unmatched"
+                    else:
+                        plan["reason"] = "jev_v2_new_work"
 
+            if plan.get("decision") == "REVIEW":
+                plan["review_retention_reason"] = _wide_create_review_retention_reason(plan)
             self._remember_arrived_message(source_event, plan)
             plans.append(plan)
             self._count_plan(plan)
@@ -3867,6 +4635,13 @@ class EventProcessor:
 
         if self.write_ledger and self.writer and self.writer_extension_supported:
             self._advance_cursors(events)
+        if (
+            self.mode == "production"
+            and self.allow_external_writes
+            and self.stats["new_review_actions"] > review_actions_before
+            and os.environ.get("DINGTODO_CIFRA_WAKEUP") == "1"
+        ):
+            self.stats["review_wakeup_queued"] = wake_review_scheduler()
         return plans
 
     @staticmethod
@@ -3881,6 +4656,60 @@ class EventProcessor:
         key = "ignored" if decision == "ignore" else decision
         if key in self.stats:
             self.stats[key] += 1
+
+    @staticmethod
+    def _persistable_decision_summary(plan: dict[str, Any]) -> dict[str, Any]:
+        decision = str(plan.get("decision") or "REVIEW").upper()
+        if decision not in {"CREATE", "REVIEW", "IGNORE"}:
+            decision = "REVIEW"
+        raw_reason = str(plan.get("reason") or "unclassified")
+        reason = raw_reason if re.fullmatch(r"[a-z][a-z0-9_]{0,95}", raw_reason) else "unclassified"
+        summary: dict[str, Any] = {"decision": decision, "reason": reason}
+        historical = (plan.get("review_personal_todo") or {}).get("historical_evidence")
+        if isinstance(historical, dict):
+            summary["historical_evidence"] = historical
+        evidence = plan.get("semantic_evidence")
+        if not isinstance(evidence, dict):
+            return summary
+        probabilities = {}
+        for field in ("applies_to_workgroup", "needs_follow_up", "prospective_action"):
+            value = evidence.get(field)
+            if (
+                isinstance(value, (int, float)) and not isinstance(value, bool)
+                and math.isfinite(float(value)) and 0 <= float(value) <= 1
+            ):
+                probabilities[field] = float(value)
+        if probabilities:
+            summary["probabilities"] = probabilities
+        scope_basis = evidence.get("scope_basis")
+        if scope_basis in {"explicit_workgroup_or_self_target", "model_semantics"}:
+            summary["scope_basis"] = scope_basis
+        date_basis = evidence.get("due_date_basis")
+        if isinstance(date_basis, str) and re.fullmatch(r"[a-z][a-z0-9_]{0,63}", date_basis):
+            summary["due_date_basis"] = date_basis
+        relation = evidence.get("thread_relation")
+        if isinstance(relation, dict):
+            choice = relation.get("choice")
+            allowed_choices = {
+                "new_follow_up", "supplement_existing", "deadline_change",
+                "complete_or_cancel", "status_only", "uncertain",
+            }
+            if choice in allowed_choices:
+                thread_summary: dict[str, Any] = {"choice": choice}
+                for field in ("confidence", "margin"):
+                    value = relation.get(field)
+                    if (
+                        isinstance(value, (int, float)) and not isinstance(value, bool)
+                        and math.isfinite(float(value)) and 0 <= float(value) <= 1
+                    ):
+                        thread_summary[field] = float(value)
+                count = relation.get("context_count")
+                if isinstance(count, int) and not isinstance(count, bool) and 0 <= count <= 8:
+                    thread_summary["context_count"] = count
+                if type(relation.get("validated")) is bool:
+                    thread_summary["validated"] = relation["validated"]
+                summary["thread_relation"] = thread_summary
+        return summary
 
     def _find_existing_business_todo(
         self, event: dict[str, Any], plan: dict[str, Any]
@@ -4633,6 +5462,11 @@ class EventProcessor:
     def _write_ledger(self, event: dict[str, Any], plan: dict[str, Any]) -> dict[str, Any]:
         if not self.writer:
             return {"created": False, "reason": "writer_unavailable"}
+        raw_payload = event.get("raw_payload")
+        decision_summary = self._persistable_decision_summary(plan)
+        if isinstance(raw_payload, dict) or "historical_evidence" in decision_summary:
+            raw_payload = dict(raw_payload) if isinstance(raw_payload, dict) else {}
+            raw_payload["_auto_todo_decision"] = decision_summary
         self.writer.execute(
             {
                 "operation": "record_message",
@@ -4646,7 +5480,7 @@ class EventProcessor:
                 "msg_type": event.get("msg_type"),
                 "resource_refs": event.get("resource_refs"),
                 "quoted_message": event.get("quoted_message"),
-                "raw_payload": event.get("raw_payload"),
+                "raw_payload": raw_payload,
                 "source": "hermes_event",
             }
         )
@@ -4663,6 +5497,7 @@ class EventProcessor:
                 # separate source row with duplicate_of_action_id on collision.
                 "business_key": plan.get("business_key"),
                 "status": status,
+                **({'allow_review_reclaim': False} if self.pi_judge is not None else {}),
             }
         )
         self.stats["ledger_writes"] += 1
@@ -4682,6 +5517,8 @@ class EventProcessor:
                         "last_error": str(plan["reason"])[:200],
                     })
                 action["rule_audit"] = audit
+                if status == "REVIEW" and is_new_review(action):
+                    self.stats["new_review_actions"] += 1
                 if isinstance(action.get("row"), dict):
                     action["row"]["rule_audit"] = audit
                 self.stats["ledger_writes"] += 1
@@ -4848,7 +5685,20 @@ class EventProcessor:
         returned_id = _as_text(detail.get("taskId") or detail.get("todoTaskId")) if isinstance(detail, dict) else ""
         if returned_id != task_id:
             raise DwsError("todo_readback_task_id_mismatch")
-        mismatches = verify_todo(detail, plan)
+        verification_plan = plan
+        if self.pi_judge is not None:
+            namespace = self.runtime_config.get('pi_receipt_identity')
+            if namespace:
+                if (detail.get('creatorId') != namespace['task_owner_id']
+                        or detail.get('executorIds') != [namespace['task_owner_id']]
+                        or detail.get('participantIds') not in ([], [namespace['task_owner_id']])):
+                    raise DwsError('pi_owner_readback_mismatch')
+                verification_plan = {**plan, 'executor_ids': [namespace['executor_info_id']]}
+            if len(detail.get('executorInfos') or []) != 1:
+                raise DwsError('pi_executor_count_mismatch')
+            if plan.get('due_iso') is None and detail.get('dueTime') not in (None, '', 0):
+                raise DwsError('pi_unexpected_due_time')
+        mismatches = verify_todo(detail, verification_plan)
         if mismatches:
             raise DwsError("todo_readback_mismatch:" + ",".join(mismatches))
         self.stats["external_todos_created"] += 1
@@ -4895,8 +5745,32 @@ def summary_result(result: dict[str, Any]) -> dict[str, Any]:
     if isinstance(stats, dict):
         output["stats"] = {
             key: value for key, value in stats.items()
-            if isinstance(value, (int, float, bool))
+            if key != "llm_calls" and isinstance(value, (int, float, bool))
         }
+        raw_error_counts = stats.get("jev_error_counts")
+        if isinstance(raw_error_counts, dict):
+            safe_error_counts: dict[str, dict[str, int]] = {}
+            for key, count in raw_error_counts.items():
+                if not isinstance(key, str) or type(count) is not int or count < 1:
+                    continue
+                code, separator, stage = key.rpartition(":")
+                if (
+                    separator
+                    and code in _SAFE_RESOLVER_CODES
+                    and stage in {"transport", "schema", "validation"}
+                ):
+                    safe_error_counts.setdefault(code, {})[stage] = count
+            if safe_error_counts:
+                output["stats"]["jev_error_counts"] = safe_error_counts
+        raw_transport_counts = stats.get("jev_transport_error_counts")
+        if isinstance(raw_transport_counts, dict):
+            safe_transport_counts = {
+                category: count
+                for category, count in raw_transport_counts.items()
+                if category in _SAFE_JEV_TRANSPORT_CATEGORIES and type(count) is int and count > 0
+            }
+            if safe_transport_counts:
+                output["stats"]["jev_transport_error_counts"] = safe_transport_counts
     parity = result.get("parity_observer")
     if isinstance(parity, dict):
         safe_parity = {
@@ -4910,22 +5784,53 @@ def summary_result(result: dict[str, Any]) -> dict[str, Any]:
 
 def validate_history_options(args: argparse.Namespace, parser: argparse.ArgumentParser) -> None:
     """Apply the same write and resolver gates to one-shot and resident runs."""
+    terra_v2_policy = bool(getattr(args, "terra_v2_policy", False))
+    resolver_flags = any((args.llm_jev, args.jev_v2_policy, terra_v2_policy,
+                          args.semantic_fallback, args.title_fields, args.date_role_fallback))
+    shadow_judgment = bool(getattr(args, "shadow_judgment", False))
+    shadow_replay_outside_window_once = bool(
+        getattr(args, "shadow_replay_outside_window_once", False)
+    )
+    daily_recovery = bool(getattr(args, "daily_recovery", False))
+    todo_lifecycle_event = getattr(args, "todo_lifecycle_event", [])
+    summary_only = bool(getattr(args, "summary_only", False))
     if args.allow_external_writes and args.mode != "production":
         parser.error("external todo writes require --mode production")
     if args.allow_external_writes and not args.write_ledger:
         parser.error("external todo writes require --write-ledger")
-    if args.llm_jev and args.jev_v2_policy:
-        parser.error("--llm-jev and --jev-v2-policy select different resolvers")
+    policy_resolvers = sum(bool(value) for value in (
+        args.llm_jev, args.jev_v2_policy, terra_v2_policy,
+    ))
+    if policy_resolvers > 1:
+        parser.error("--llm-jev, --jev-v2-policy, and --terra-v2-policy select different resolvers")
+    policy_enabled = bool(args.jev_v2_policy or terra_v2_policy)
     native_fallbacks = any((args.semantic_fallback, args.title_fields, args.date_role_fallback))
-    if native_fallbacks and not args.jev_v2_policy:
-        parser.error("native fallback flags require --jev-v2-policy")
+    if native_fallbacks and not policy_enabled:
+        parser.error("native fallback flags require --jev-v2-policy or --terra-v2-policy")
     if args.supervised_rollout:
-        if args.mode != "production" or not args.jev_v2_policy:
-            parser.error("--supervised-rollout requires --mode production and --jev-v2-policy")
+        if args.mode != "production" or not policy_enabled:
+            parser.error("--supervised-rollout requires --mode production and a policy resolver")
         if not native_fallbacks:
             parser.error("--supervised-rollout requires at least one native fallback flag")
     if args.mode == "production" and native_fallbacks and not args.supervised_rollout:
         parser.error("production native fallbacks require --supervised-rollout")
+    if shadow_judgment and (
+        args.mode != "shadow" or args.write_ledger or args.allow_external_writes
+        or not resolver_flags or todo_lifecycle_event or not summary_only
+    ):
+        parser.error("--shadow-judgment requires resolver flags in read-only shadow mode")
+    if args.mode == "shadow" and resolver_flags and not shadow_judgment:
+        parser.error("shadow resolver flags require --shadow-judgment")
+    if args.mode != "shadow" and resolver_flags and not args.write_ledger:
+        parser.error("non-shadow resolver flags require --write-ledger")
+    if shadow_replay_outside_window_once and (
+        args.mode != "shadow" or not daily_recovery or args.not_before is None
+        or args.write_ledger or args.allow_external_writes or todo_lifecycle_event
+        or not summary_only
+    ):
+        parser.error(
+            "--shadow-replay-outside-window-once requires shadow daily-recovery, not-before, and no writes"
+        )
 
 
 def _parse_todo_lifecycle_argument(value: str) -> dict[str, str]:
@@ -4942,11 +5847,43 @@ def build_history_poller(args: argparse.Namespace) -> OneShotHistoryPoller:
     if args.write_ledger:
         configure_writer_environment()
         writer = WorkWriter()
-    if args.jev_v2_policy:
+    processor_factory = None
+    if getattr(args, "pi_judgment", False):
+        from pi_scan_judge import make_judge
+        if (args.mode != 'production' or not args.write_ledger or not args.allow_external_writes
+                or args.not_before is None or any(getattr(args, flag, False) for flag in (
+                    'terra_v2_policy', 'jev_v2_policy', 'llm_jev', 'semantic_fallback',
+                    'title_fields', 'date_role_fallback', 'supervised_rollout'))):
+            raise ValueError('pi_scanner_requires_durable_mode_without_legacy_semantics')
+        dispatcher_id = os.environ.get('DINGTODO_PI_DISPATCHER_ID', '').strip()
+        owner_id = os.environ.get('DINGTODO_PI_OWNER_ID', '').strip()
+        receipt_id = os.environ.get('DINGTODO_PI_RECEIPT_OWNER_ID', '').strip()
+        info_id = os.environ.get('DINGTODO_PI_RECEIPT_INFO_ID', '').strip()
+        if not dispatcher_id or not owner_id or not receipt_id or not info_id or dispatcher_id == owner_id:
+            raise ValueError('pi_scanner_identity_bindings_missing')
+        receipt_identity = {'task_owner_id': receipt_id, 'executor_info_id': info_id}
+        dispatchers = {dispatcher_id: {'name': '张云云', 'role': 'materials_dispatch_clerk'}}
+        judge = make_judge(dispatchers)
+
+        def processor_factory(config, self_user, **kwargs):
+            if self_user.get('user_id') != owner_id or self_user.get('name') != '李林骁':
+                raise ValueError('pi_scanner_owner_mismatch')
+            processor = EventProcessor({**config, 'pi_confirmed_dispatchers': dispatchers,
+                                        'pi_receipt_identity': receipt_identity,
+                                        'pi_live_cutoff': args.not_before}, self_user,
+                                       pi_judge=judge, **kwargs)
+            if not processor.writer_extension_supported:
+                raise ValueError('pi_scanner_writer_unavailable')
+            return processor
+
+        resolver = None
+    elif getattr(args, "terra_v2_policy", False):
+        resolver = TerraV2Resolver()
+    elif args.jev_v2_policy:
         resolver = JevV2Resolver(new_policy=True)
     else:
         resolver = JevResolver() if args.llm_jev else None
-    semantic_fallback = SemanticFallbackResolver() if args.semantic_fallback else None
+    semantic_fallback = build_semantic_fallback_resolver() if args.semantic_fallback else None
     title_resolver = TitleFieldResolver() if args.title_fields else None
     date_role_fallback_resolver = DateRoleFallbackResolver() if args.date_role_fallback else None
     return OneShotHistoryPoller(
@@ -4959,12 +5896,17 @@ def build_history_poller(args: argparse.Namespace) -> OneShotHistoryPoller:
         ),
         writer=writer,
         resolver=resolver,
+        processor_factory=processor_factory,
         semantic_fallback=semantic_fallback,
         title_resolver=title_resolver,
         date_role_fallback_resolver=date_role_fallback_resolver,
         supervised_rollout=args.supervised_rollout,
         not_before=args.not_before,
         daily_recovery=bool(getattr(args, "daily_recovery", False)),
+        shadow_judgment=bool(getattr(args, "shadow_judgment", False)),
+        shadow_replay_outside_window_once=bool(
+            getattr(args, "shadow_replay_outside_window_once", False)
+        ),
         mode=args.mode,
         write_ledger=args.write_ledger,
         allow_external_writes=args.allow_external_writes,
@@ -4999,12 +5941,25 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--allow-external-writes", action="store_true", help="explicitly allow production todo writes")
     parser.add_argument("--llm-jev", action="store_true", help="use bounded Jev follow-up semantics")
     parser.add_argument("--jev-v2-policy", action="store_true", help="use the JevV2 new-policy resolver")
+    parser.add_argument(
+        "--terra-v2-policy", action="store_true",
+        help="use the Terra low resolver with the JevV2 policy/output contract",
+    )
+    parser.add_argument("--pi-judgment", action="store_true", help="use Pi as the only semantic judge")
     parser.add_argument("--semantic-fallback", action="store_true", help="enable bounded native semantic fallback")
     parser.add_argument("--title-fields", action="store_true", help="enable bounded native title-field resolution")
     parser.add_argument("--date-role-fallback", action="store_true", help="enable bounded native date-role resolution")
     parser.add_argument(
         "--supervised-rollout", action="store_true",
         help="separately authorize native semantic/date/title resolvers in production with JevV2 new policy",
+    )
+    parser.add_argument(
+        "--shadow-judgment", action="store_true",
+        help="explicitly allow configured resolvers in read-only shadow mode only",
+    )
+    parser.add_argument(
+        "--shadow-replay-outside-window-once", action="store_true",
+        help="one-shot read-only shadow replay may bypass execution and calendar gates",
     )
     parser.add_argument(
         "--not-before", type=_parse_not_before_argument, metavar="RFC3339+08:00",

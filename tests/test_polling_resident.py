@@ -5,7 +5,6 @@ from pathlib import Path
 import subprocess
 import sys
 import threading
-from types import SimpleNamespace
 from unittest.mock import patch
 
 import pytest
@@ -111,7 +110,13 @@ def test_resident_cli_defaults_to_fifteen_minutes_and_approved_floor():
     assert args.interval_seconds == 900
     assert args.max_cycles is None
     assert args.not_before == FLOOR
+    assert args.disable_event_history_replay is False
     assert "--max-cycles" in build_argument_parser().format_help()
+
+    replay_disabled = build_argument_parser().parse_args([
+        "--state-dir", "/tmp/synthetic-state", "--disable-event-history-replay",
+    ])
+    assert replay_disabled.disable_event_history_replay is True
 
 
 def test_unit_example_selects_the_resident_and_shared_production_configuration():
@@ -126,11 +131,13 @@ def test_unit_example_selects_the_resident_and_shared_production_configuration()
     assert "--state-dir %h/.local/state/dws-history-listener" in unit
     assert "--mode production --write-ledger --allow-external-writes" in unit
     for flag in (
-        "--jev-v2-policy", "--semantic-fallback", "--title-fields",
-        "--date-role-fallback", "--supervised-rollout",
+        "--disable-event-history-replay", "--jev-v2-policy", "--semantic-fallback",
+        "--supervised-rollout",
         "--not-before 2026-10-08T00:00:00+08:00",
     ):
         assert flag in unit
+    assert "--title-fields" not in unit
+    assert "--date-role-fallback" not in unit
     assert "OnCalendar=" not in unit
     assert "20min" not in unit
 
@@ -184,7 +191,7 @@ def test_scheduler_skips_missed_ticks_after_a_long_cycle_without_spinning(tmp_pa
             starts.append(clock[0])
             if len(starts) == 1:
                 clock[0] += 2000.0
-            return {"status": "COMPLETED", "messages": 0, "stats": {"llm_calls": 0}}
+            return {"status": "COMPLETED", "messages": 0, "stats": {"received": 0}}
 
     def wait(seconds):
         waits.append(seconds)
@@ -321,18 +328,21 @@ def test_sigterm_stop_interrupts_wait_for_shared_daily_recovery_lock(tmp_path):
 
 
 def test_factory_constructs_providers_once_and_resident_reuses_them(tmp_path):
-    from polling_resident import run_resident
+    from polling_resident import _validate_resident_options, build_argument_parser, run_resident
 
     adapter = FakeAdapter()
     reader = FakeReader()
     dws = FakeDws()
     writer = FakeWriter()
-    args = SimpleNamespace(
-        mode="production", write_ledger=True, allow_external_writes=True,
-        llm_jev=False, jev_v2_policy=False, semantic_fallback=False,
-        title_fields=False, date_role_fallback=False, supervised_rollout=False,
-        not_before=FLOOR, resource_dir="/tmp/synthetic-resource-dir",
-    )
+    parser = build_argument_parser()
+    args = parser.parse_args([
+        "--state-dir", str(tmp_path / "state"),
+        "--mode", "production",
+        "--write-ledger",
+        "--allow-external-writes",
+    ])
+    assert not hasattr(args, "shadow_judgment")
+    _validate_resident_options(args, parser)
 
     with (
         patch.object(event_worker, "WorkQueryAdapter", return_value=adapter) as adapter_ctor,
@@ -340,6 +350,7 @@ def test_factory_constructs_providers_once_and_resident_reuses_them(tmp_path):
         patch.object(event_worker, "DwsClient", return_value=dws) as dws_ctor,
         patch.object(event_worker, "WorkWriter", return_value=writer) as writer_ctor,
         patch.object(event_worker, "configure_writer_environment") as configure,
+        patch.object(event_worker.DwsParityLedger, "from_environment", return_value=None),
     ):
         poller = event_worker.build_history_poller(args)
         poller.now_factory = lambda: NOW
@@ -362,6 +373,31 @@ def test_factory_constructs_providers_once_and_resident_reuses_them(tmp_path):
     writer_ctor.assert_called_once_with()
     configure.assert_called_once_with()
     assert len(reader.calls) == 2
+
+
+def test_one_shot_cli_keeps_full_shared_validation_namespace():
+    class FakePoller:
+        def run_once(self):
+            return {"status": "SKIPPED", "messages": 0}
+
+    with patch.object(event_worker, "build_history_poller", return_value=FakePoller()) as factory:
+        assert event_worker.main([
+            "--once",
+            "--summary-only",
+            "--mode", "production",
+            "--write-ledger",
+            "--allow-external-writes",
+            "--jev-v2-policy",
+            "--semantic-fallback",
+            "--supervised-rollout",
+        ]) == 0
+
+    factory.assert_called_once()
+    args = factory.call_args.args[0]
+    assert args.shadow_judgment is False
+    assert args.shadow_replay_outside_window_once is False
+    assert args.todo_lifecycle_event == []
+    assert args.summary_only is True
 
 
 def test_real_poller_zero_new_sources_makes_no_model_calls_across_cycles(tmp_path):
@@ -471,6 +507,61 @@ def test_incomplete_cycle_keeps_pending_then_restart_clears_after_complete(tmp_p
     assert state.snapshot() == {}
     assert writer2.requests == []
     assert model_calls2 == []
+
+
+def test_resident_can_leave_event_history_snapshots_for_daily_recovery(tmp_path):
+    from polling_resident import run_resident
+
+    class PendingState:
+        def __init__(self):
+            self.acknowledged = []
+
+        def retain_scope(self, _group_ids):
+            pass
+
+        def ensure_pending(self, _group_ids):
+            pass
+
+        def snapshot(self):
+            return {}
+
+        def history_event_snapshot(self):
+            raise AssertionError("resident must not read event history snapshots")
+
+        def history_event_errors_snapshot(self):
+            raise AssertionError("resident must not read event history errors")
+
+        def acknowledge(self, snapshot):
+            self.acknowledged.append(snapshot)
+
+        def acknowledge_history_events(self, *_args):
+            raise AssertionError("resident must leave event history for recovery")
+
+    class Poller:
+        mode = "production"
+        write_ledger = True
+
+        def __init__(self):
+            self.history_replay_state = object()
+
+        def run_once(self):
+            assert self.history_replay_state is None
+            return {
+                "status": "COMPLETED",
+                "messages": 0,
+                "history_replay_complete": False,
+            }
+
+    state = PendingState()
+    result = run_resident(
+        Poller(), state=state,
+        scope_loader=lambda: ["synthetic-conversation"],
+        lock_path=tmp_path / "work.lock", max_cycles=1,
+        replay_history_events=False, output=lambda _record: None,
+    )
+
+    assert result == 0
+    assert state.acknowledged == [{}]
 
 
 if __name__ == "__main__":

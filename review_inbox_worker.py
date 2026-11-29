@@ -110,16 +110,13 @@ def main():
             result = run_scheduler(conn, profile=args.profile, bot_open_id=args.bot_open_id,
                                    owner_open_id=args.scheduler_owner_open_id, app_id=args.app_id,
                                    lock_path=args.lock or _default_lock_path(conn))
-            if result.get('status') == 'scheduler_not_enabled':
-                result = run(conn, args.profile, args.bot_open_id, args.app_id, args.lock,
-                             batch_id=args.batch, send_ack=not args.skip_ack,
-                             open_only=args.open_only)
         else:
             result = run(conn, args.profile, args.bot_open_id, args.app_id, args.lock,
                          batch_id=args.batch, send_ack=not args.skip_ack,
                          open_only=args.open_only)
         print(json.dumps(result, ensure_ascii=False))
-        return 0
+        return 2 if (args.scheduler_owner_open_id
+                     and result.get('status') == 'scheduler_not_enabled') else 0
     except (ValueError, RuntimeError, OSError, json.JSONDecodeError, subprocess.TimeoutExpired) as exc:
         print(json.dumps({'status': 'error', 'reason': str(exc)}), file=sys.stderr)
         return 2

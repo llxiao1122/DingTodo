@@ -20,7 +20,7 @@ WRITE_OPERATIONS = frozenset(
         "advance_scan_state",
         "review_area_duty",
         "resolve_review_ignore",
-        "claim_review_create",
+        "claim_review_create", "claim_pi_review_create", "restore_unstarted_pi_claim",
         "repair_review_duplicate_family",
         "detach_review_duplicate_action",
     }
@@ -294,12 +294,31 @@ def normalize_request(request: dict[str, Any]) -> dict[str, Any]:
     if not isinstance(dry_run, bool):
         raise InvalidWriteRequest("invalid:dry_run")
 
-    if operation in {"resolve_review_ignore", "claim_review_create"}:
+    if operation in {"resolve_review_ignore", "claim_review_create", "claim_pi_review_create", "restore_unstarted_pi_claim"}:
         allowed = {"operation", "dry_run", "action_id", "conversation_id", "message_id",
                    "expected_updated_at", "expected_business_key"}
+        extras = {}
+        if operation == 'claim_pi_review_create':
+            allowed |= {'source_sha256', 'pi_evidence'}
+            digest = _ascii_text(request.get('source_sha256'), 'source_sha256', required=True, max_length=64)
+            if len(digest) != 64 or any(c not in '0123456789abcdef' for c in digest):
+                raise InvalidWriteRequest('invalid:source_sha256')
+            evidence = request.get('pi_evidence')
+            if not isinstance(evidence, dict) or set(evidence) != {'title', 'due_iso', 'business_key', 'executor_id', 'source_spans'}:
+                raise InvalidWriteRequest('invalid:pi_evidence')
+            spans = evidence['source_spans']
+            if not isinstance(spans, dict) or set(spans) != {'audience', 'object', 'action', 'deadline'}:
+                raise InvalidWriteRequest('invalid:pi_source_spans')
+            extras = {'source_sha256': digest, 'pi_evidence': {
+                'title': _text(evidence['title'], 'title', required=True, max_length=80),
+                'due_iso': _ascii_text(evidence['due_iso'], 'due_iso', max_length=64) or None,
+                'business_key': _ascii_text(evidence['business_key'], 'business_key', required=True, max_length=64),
+                'executor_id': _ascii_text(evidence['executor_id'], 'executor_id', required=True, max_length=128),
+                'source_spans': {k: _text(v, k, required=k != 'deadline', max_length=100) or None for k, v in spans.items()},
+            }}
         _reject_unknown(request, allowed)
         return {
-            "operation": operation, "dry_run": dry_run,
+            "operation": operation, "dry_run": dry_run, **extras,
             "action_id": _positive_int(request.get("action_id"), "action_id"),
             "conversation_id": _ascii_text(request.get("conversation_id"), "conversation_id", required=True, max_length=128),
             "message_id": _ascii_text(request.get("message_id"), "message_id", required=True, max_length=128),
@@ -427,9 +446,12 @@ def normalize_request(request: dict[str, Any]) -> dict[str, Any]:
 
     if operation == "claim_action":
         allowed = {
-            "operation", "dry_run", "conversation_id", "message_id", "action_key", "business_key", "status",
+            "operation", "dry_run", "conversation_id", "message_id", "action_key", "business_key", "status", "allow_review_reclaim",
         }
         _reject_unknown(request, allowed)
+        reclaim = request.get('allow_review_reclaim', True)
+        if not isinstance(reclaim, bool):
+            raise InvalidWriteRequest('invalid:allow_review_reclaim')
         status = _text(request.get("status") or "CLAIMED", "status", max_length=32)
         if status not in {"CLAIMED", "REVIEW", "IGNORED"}:
             raise InvalidWriteRequest("invalid:status")
@@ -440,7 +462,7 @@ def normalize_request(request: dict[str, Any]) -> dict[str, Any]:
             "message_id": _ascii_text(request.get("message_id"), "message_id", required=True, max_length=128),
             "action_key": _ascii_text(request.get("action_key"), "action_key", required=True, max_length=64),
             "business_key": _ascii_text(request.get("business_key"), "business_key", max_length=64) or None,
-            "status": status,
+            "status": status, 'allow_review_reclaim': reclaim,
         }
 
     if operation == "claim_child_action":

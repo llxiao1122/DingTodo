@@ -3,6 +3,7 @@ import math
 import sys
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
@@ -47,6 +48,76 @@ def processor(answers, *, text=None, candidates=(), complete=True, sender="OTHER
     return proc, result
 
 
+def production_processor(answers):
+    config, self_user = runtime()
+
+    def transport(payload, timeout):
+        response = dict(answers)
+        questions = payload["questions"]
+        if "source_clause" in questions and "source_clause" not in response:
+            options = questions["source_clause"]["criteria"]
+            response["source_clause"] = {
+                "type": "choice", "choice": "none",
+                "probabilities": {key: (.98 if key == "none" else .005) for key in options},
+                "confidence": .98,
+            }
+        if "due_date" in questions and "due_date" not in response:
+            options = questions["due_date"]["criteria"]
+            choices = [key for key in options if key.startswith("date_")]
+            selected = choices[0] if choices else "none"
+            response["due_date"] = {
+                "type": "choice", "choice": selected,
+                "probabilities": {
+                    key: (.97 if key == selected else (.01 if key.startswith("date_") else .005))
+                    for key in options
+                },
+                "confidence": .97,
+            }
+        return {"answers": response}
+
+    class FakeWriter:
+        is_durable_work_writer = True
+
+        def contract_info(self):
+            return {
+                "contract_version": "polardb-work-writer/0.2.0",
+                "schema_supported": True,
+                "operations": [
+                    "claim_child_action", "save_assignment_audit",
+                    "link_external_task", "save_action_result",
+                ],
+            }
+
+        def execute(self, request):
+            if request["operation"] == "claim_action":
+                return {"created": True, "action_id": 73}
+            return {
+                "ok": True, "committed": True,
+                "action_id": request.get("action_id"),
+                "row": {
+                    "status": request.get("status"),
+                    "external_task_id": request.get("external_task_id"),
+                },
+            }
+
+    class FakeDws:
+        def resolve_exact(self, names):
+            return {name: "LIVE-" + name for name in names}
+
+    candidate = {
+        "business_key": "old", "external_task_id": "task-old",
+        "route_module": "materials", "route_owner": "李林骁",
+        "status": "EXTERNAL_CREATED", "source_text": "请完成库存核对工作。",
+        "message_time": "2026-09-20 09:00:00",
+    }
+    return EventProcessor(
+        config, self_user, mode="production", write_ledger=True,
+        allow_external_writes=True, dws=FakeDws(), writer=FakeWriter(),
+        llm_resolver=JevV2Resolver(transport=transport),
+        existing_actions=[candidate], business_candidate_query_complete=True,
+    )
+
+
 class JevV2ContractTests(unittest.TestCase):
     def test_official_noul_contract_and_live_transport_path_shape(self):
         captured = {}
@@ -75,8 +146,37 @@ class JevV2ContractTests(unittest.TestCase):
     def test_same_work_is_judged_and_not_created(self):
         candidate = {"business_key":"old", "external_task_id":"task-old", "route_module":"materials", "route_owner":"苗笑天", "status":"EXTERNAL_CREATED", "source_text":"请完成库存核对工作。", "message_time":"2026-09-20 09:00:00"}
         _, plan = processor({"prospective_action":{"type":"noul","noul":.97}, "same_work_business_0":{"type":"noul","noul":.94}}, candidates=[candidate])
-        self.assertEqual(plan["decision"], "IGNORE")
-        self.assertEqual(plan["reason"], "jev_v2_same_work_already_exists")
+        self.assertEqual(plan["decision"], "REVIEW")
+        self.assertEqual(plan["reason"], "jev_v2_exact_business_check_unavailable")
+
+    def test_same_work_score_requires_exact_business_readback_before_ignore(self):
+        answers = {
+            "prospective_action": {"type": "noul", "noul": .97},
+            "same_work_business_0": {"type": "noul", "noul": .94},
+        }
+        source = "@李林骁 请于2026-09-30前完成库存核对工作。"
+
+        cases = (
+            (None, "CREATE", "jev_v2_new_work", True),
+            ("task-old", "IGNORE", "business_todo_already_exists", False),
+            (RuntimeError("synthetic incomplete exact search"), "REVIEW", "business_search_incomplete", False),
+        )
+        for exact_result, expected_decision, expected_reason, should_write in cases:
+            with self.subTest(exact_result=type(exact_result).__name__ if isinstance(exact_result, Exception) else exact_result):
+                processor = production_processor(answers)
+                exact_patch = (
+                    {"side_effect": exact_result}
+                    if isinstance(exact_result, Exception)
+                    else {"return_value": exact_result}
+                )
+                with patch.object(processor, "_find_existing_business_todo", **exact_patch) as exact_lookup, \
+                     patch.object(processor, "_write_external", return_value="new-task") as write_external:
+                    plan = processor.process_batch([event(text=source)])[0]
+
+                self.assertEqual(plan["decision"], expected_decision)
+                self.assertEqual(plan["reason"], expected_reason)
+                exact_lookup.assert_called_once()
+                self.assertEqual(write_external.called, should_write)
 
     def test_low_action_signal_is_ignore(self):
         _, plan = processor({"prospective_action":{"type":"noul","noul":.08}})

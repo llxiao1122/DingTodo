@@ -1004,23 +1004,29 @@ def test_shared_advisory_lock_prevents_concurrent_sweeps_double_running(tmp_path
     assert state.snapshot() == {}
 
 
-def test_opening_wake_uses_one_clock_boundary_without_weekday_assumptions():
+def test_opening_wake_uses_0930_china_time_without_weekday_assumptions():
     from datetime import datetime, timezone, timedelta
 
     china = timezone(timedelta(hours=8))
-    assert next_opening_wake(datetime.fromisoformat("2026-10-10T08:59:00+08:00")) == datetime.fromisoformat(
-        "2026-10-10T09:00:00+08:00"
+    assert next_opening_wake(datetime.fromisoformat("2026-10-10T09:29:59+08:00")) == datetime.fromisoformat(
+        "2026-10-10T09:30:00+08:00"
     )
-    assert next_opening_wake(datetime.fromisoformat("2026-10-10T09:00:00+08:00")) == datetime.fromisoformat(
-        "2026-10-11T09:00:00+08:00"
+    assert next_opening_wake(datetime.fromisoformat("2026-10-10T09:30:00+08:00")) == datetime.fromisoformat(
+        "2026-10-11T09:30:00+08:00"
+    )
+    assert next_opening_wake(datetime.fromisoformat("2026-10-10T16:29:59+08:00")) == datetime.fromisoformat(
+        "2026-10-11T09:30:00+08:00"
+    )
+    assert next_opening_wake(datetime.fromisoformat("2026-10-10T16:30:00+08:00")) == datetime.fromisoformat(
+        "2026-10-11T09:30:00+08:00"
     )
 
 
-def test_startup_that_crosses_0900_runs_one_pending_opening_catchup(tmp_path):
+def test_startup_that_crosses_0930_runs_one_pending_opening_catchup(tmp_path):
     from datetime import datetime
     from listener_engine import ListenerSupervisor
 
-    clock = [datetime.fromisoformat("2026-10-10T08:59:00+08:00")]
+    clock = [datetime.fromisoformat("2026-10-10T09:29:59+08:00")]
     opened = threading.Event()
     now_calls = [0]
 
@@ -1047,7 +1053,7 @@ def test_startup_that_crosses_0900_runs_one_pending_opening_catchup(tmp_path):
 
     class OpeningTransport:
         def start_group(self, _group, _on_event, _on_ready):
-            clock[0] = datetime.fromisoformat("2026-10-10T09:00:00+08:00")
+            clock[0] = datetime.fromisoformat("2026-10-10T09:30:00+08:00")
             opened.set()
             supervisor.request_stop()
             return Handle()

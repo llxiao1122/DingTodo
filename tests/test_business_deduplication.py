@@ -11,6 +11,7 @@ sys.path.insert(0, str(ROOT))
 from dws_adapter import DwsClient, DwsError  # noqa: E402
 from event_worker import EventProcessor  # noqa: E402
 from routing import build_source_comment, plan_message  # noqa: E402
+from business_dedupe import candidate_matches_business  # noqa: E402
 
 
 SOURCE_TEXT = "请于10月20日前完成危险废物清单核对整改。"
@@ -166,6 +167,88 @@ class DwsSearchAdapterTests(unittest.TestCase):
 
 
 class BusinessSearchPipelineTests(unittest.TestCase):
+    def test_message_record_keeps_bounded_decision_reason_and_thread_evidence(self):
+        dws, writer = FakeDws(search_rows=[]), FakeWriter()
+        processor = self._processor(dws, writer)
+        event = self._event(message_id="audited-thread-source")
+        event["raw_payload"] = {"threadId": "synthetic-thread", "messageId": event["message_id"]}
+        processor._write_ledger(event, {
+            "decision": "REVIEW",
+            "reason": "jev_v2_thread_item_update_requires_review",
+            "semantic_evidence": {
+                "applies_to_workgroup": 0.91,
+                "needs_follow_up": 0.82,
+                "prospective_action": 0.79,
+                "scope_basis": "model_semantics",
+                "thread_relation": {
+                    "choice": "deadline_change", "confidence": 0.98,
+                    "margin": 0.9, "validated": True, "context_count": 2,
+                    "untrusted_extra": "must not persist",
+                },
+                "untrusted_prompt": "must not persist",
+            },
+        })
+
+        recorded = next(row for row in writer.requests if row["operation"] == "record_message")
+        summary = recorded["raw_payload"]["_auto_todo_decision"]
+        self.assertEqual(summary["reason"], "jev_v2_thread_item_update_requires_review")
+        self.assertEqual(summary["thread_relation"]["choice"], "deadline_change")
+        self.assertNotIn("untrusted_extra", summary["thread_relation"])
+        self.assertNotIn("untrusted_prompt", summary)
+
+    def test_thread_supplement_links_only_to_the_exact_read_back_context_source(self):
+        source_comment = build_source_comment(OLD_SOURCE)
+        plan = {
+            "title": "危险废物清单核对整改",
+            "due_iso": "2026-10-20T18:00:00+08:00",
+            "executor_names": ["苗笑天", "李林骁"],
+            "executor_ids": ["LIVE-苗笑天", "SELF"],
+            "semantic_evidence": {
+                "thread_relation": {"choice": "supplement_existing", "validated": True},
+            },
+        }
+        detail = {
+            "taskId": "existing-task",
+            "subject": plan["title"],
+            "isDone": False,
+            "dueTime": "2026-10-20T18:00:00+08:00",
+            "executorInfos": [
+                {"name": "苗笑天", "userId": "LIVE-苗笑天"},
+                {"name": "李林骁", "userId": "SELF"},
+            ],
+        }
+        event = {
+            "conversation_id": "conv-1",
+            "message_id": "followup-source",
+            "group": OLD_SOURCE["group"],
+            "text": "补充完成后反馈结果。",
+            "thread_id": "thread-1",
+            "thread_context_status": "complete",
+            "thread_context_messages": [{
+                "conversation_id": "conv-1",
+                "message_id": OLD_SOURCE["message_id"],
+                "group": OLD_SOURCE["group"],
+                "thread_id": "thread-1",
+                "text": OLD_SOURCE["text"],
+            }],
+        }
+
+        self.assertTrue(candidate_matches_business(
+            task_id="existing-task", detail=detail, comments=[{"content": source_comment}],
+            plan=plan, event=event, today=date(2026, 10, 18),
+        ))
+        self.assertFalse(candidate_matches_business(
+            task_id="existing-task", detail=detail, comments=[{"content": source_comment}],
+            plan={**plan, "semantic_evidence": {}}, event=event, today=date(2026, 10, 18),
+        ))
+        wrong_source = {**event, "thread_context_messages": [{
+            **event["thread_context_messages"][0], "message_id": "different-source",
+        }]}
+        self.assertFalse(candidate_matches_business(
+            task_id="existing-task", detail=detail, comments=[{"content": source_comment}],
+            plan=plan, event=wrong_source, today=date(2026, 10, 18),
+        ))
+
     def setUp(self):
         class FixedDatetime(datetime):
             @classmethod

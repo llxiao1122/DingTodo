@@ -19,9 +19,15 @@ DEFAULT_UNITS = ('hermes-dingtalk-history-resident', 'hermes-dingtalk-daily-reco
 STREAM_RELEASE_UNITS = tuple(service.removesuffix('.service') for service in STREAM_SERVICES)
 UNITS = (*DEFAULT_UNITS, *STREAM_RELEASE_UNITS)
 SYSTEMD_ROOT = Path('/etc/systemd/system')
-WORK_LOCK = Path('/root/.hermes/dingtalk-listener-state/work.lock')
 
 MAX_CIFRA_APP_ID_LENGTH = 256
+
+
+DEEPSEEK_ENV_FILE = '/etc/dingtodo-deepseek.env'
+DEEPSEEK_ENV_FILE_UNITS = frozenset({
+    'hermes-dingtalk-history-resident',
+    'hermes-dingtalk-daily-recovery',
+})
 
 
 def _is_valid_cifra_app_id(value: str | None) -> bool:
@@ -36,6 +42,22 @@ def _is_valid_cifra_app_id(value: str | None) -> bool:
 
 def _escape_systemd_environment_value(value: str) -> str:
     return value.replace('\\', '\\\\').replace('"', '\\"').replace('%', '%%')
+
+
+def _ensure_deepseek_environment_file(content: str) -> str:
+    directive = 'EnvironmentFile=' + DEEPSEEK_ENV_FILE
+    lines = content.splitlines()
+    output = []
+    inserted = False
+    for line in lines:
+        if line == directive:
+            if inserted:
+                continue
+            inserted = True
+        output.append(line)
+    if not inserted:
+        output.append(directive)
+    return '\n'.join(output) + '\n'
 
 
 def allowed_override_paths(root: Path = SYSTEMD_ROOT) -> set[str]:
@@ -135,12 +157,16 @@ def save_rollback_record(path: Path, platform: SystemdPlatform, changes: dict[st
     return record
 
 
-def rollback(record: dict, *, platform: SystemdPlatform, lock) -> None:
+def rollback(record: dict, *, platform: SystemdPlatform, lock,
+             expected_work_lock: tuple[Path, tuple[int, str]] | None = None) -> None:
     previous, installed = record.get('previous'), record.get('installed')
     if (not isinstance(previous, dict) or not isinstance(installed, dict) or not previous
             or set(previous) != set(installed) or not set(previous) <= allowed_override_paths()):
         raise ValueError('rollback_record_invalid')
     def verify_current():
+        if (expected_work_lock is not None
+                and platform.resolve_resident_work_lock() != expected_work_lock):
+            raise ValueError('resident_work_lock_changed')
         if any(platform.read_override(path) != content for path, content in installed.items()):
             raise ValueError('rollback_current_configuration_changed')
     units = _units_for_override_paths(previous)
@@ -182,6 +208,22 @@ def plan(bundle: Path, metadata: dict, *, cifra_app_id: str | None = None,
         if baseline.is_symlink() or not baseline.is_file():
             raise ValueError('service_baseline_missing:' + unit)
         content = render(baseline.read_text(), bundle)
+        if unit in DEEPSEEK_ENV_FILE_UNITS:
+            content = _ensure_deepseek_environment_file(content)
+        if unit == 'hermes-dingtalk-history-resident':
+            lines = content.splitlines()
+            starts = [i for i, line in enumerate(lines)
+                      if line.startswith('ExecStart=') and line != 'ExecStart=']
+            if len(starts) != 1:
+                raise ValueError('resident_exec_start_invalid')
+            line = lines[starts[0]]
+            for flag in ('--title-fields', '--date-role-fallback'):
+                line = re.sub(r'(?<!\S)' + re.escape(flag) + r'(?=\s|$)', '', line)
+            replay_opt_out = '--disable-event-history-replay'
+            if not re.search(r'(?<!\S)' + re.escape(replay_opt_out) + r'(?=\s|$)', line):
+                line += ' ' + replay_opt_out
+            lines[starts[0]] = line
+            content = '\n'.join(lines) + '\n'
         if unit == 'cifra-review-inbox':
             if scheduler_owner_open_id:
                 lines = content.splitlines()
@@ -217,7 +259,9 @@ def main() -> int:
         if any(platform.read_override(path) != content for path, content in record['installed'].items()):
             raise ValueError('rollback_current_configuration_changed')
         if args.apply:
-            rollback(record, platform=platform, lock=work_lock(WORK_LOCK))
+            work_lock_path, resident_identity = platform.resolve_resident_work_lock()
+            rollback(record, platform=platform, lock=work_lock(work_lock_path),
+                     expected_work_lock=(work_lock_path, resident_identity))
         print(json.dumps({'status': 'rolled_back' if args.apply else 'rollback_preview',
                           'units': list(selected_units)}))
         return 0
@@ -243,9 +287,12 @@ def main() -> int:
     if args.rollback_record is None:
         raise ValueError('rollback_record_required')
     platform = SystemdPlatform(set(changes))
+    work_lock_path, resident_identity = platform.resolve_resident_work_lock()
     record = save_rollback_record(args.rollback_record, platform, changes, units=selected_units)
     def verify_for_switch():
         verify_bundle(args.bundle, metadata)
+        if platform.resolve_resident_work_lock() != (work_lock_path, resident_identity):
+            raise ValueError('resident_work_lock_changed')
         if any(platform.read_override(path) != content for path, content in record['previous'].items()):
             raise ValueError('rollback_baseline_changed')
     selected_services = tuple(unit + '.service' for unit in selected_units
@@ -255,7 +302,7 @@ def main() -> int:
         for service in selected_services
     }
     switch(platform=platform, changes=changes,
-           verify_bundle=verify_for_switch, lock=work_lock(WORK_LOCK),
+           verify_bundle=verify_for_switch, lock=work_lock(work_lock_path),
            services=selected_services, expected_service_states=expected_service_states)
     print(json.dumps({'status': 'switched', 'commit': metadata['commit']}))
     return 0

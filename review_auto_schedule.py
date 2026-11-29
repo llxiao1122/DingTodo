@@ -114,27 +114,145 @@ def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
                         ('table', table)).fetchone() is not None
 
 
-def _active_answered_batch(conn: sqlite3.Connection) -> str | None:
-    if not _table_exists(conn, 'review_auto_enabled'):
-        return None
+def _is_at_or_after(value: str, boundary: str) -> bool:
+    try:
+        return _local_datetime(value) >= _local_datetime(boundary)
+    except (TypeError, ValueError):
+        return False
+
+
+def _current_scheduler_dispatch(conn: sqlite3.Connection, batch_id: str,
+                                enabled_at: str) -> bool:
+    if not _table_exists(conn, 'review_auto_scheduled_dispatch'):
+        return False
+    row = conn.execute('SELECT registered_at FROM review_auto_scheduled_dispatch '
+                       'WHERE batch_id=?', (batch_id,)).fetchone()
+    return bool(row and _is_at_or_after(row[0], enabled_at))
+
+
+def _current_scheduler_batch(conn: sqlite3.Connection, batch_id: str,
+                             prompt_time: str, enabled_at: str) -> bool:
+    if not (_table_exists(conn, 'review_auto_scheduled_dispatch')
+            and _table_exists(conn, 'review_auto_enabled')):
+        return False
+    row = conn.execute('''
+        SELECT dispatch.registered_at, enabled.enabled_at
+        FROM review_auto_scheduled_dispatch AS dispatch
+        JOIN review_auto_enabled AS enabled ON enabled.batch_id=dispatch.batch_id
+        WHERE dispatch.batch_id=?
+    ''', (batch_id,)).fetchone()
+    if not row or not _is_at_or_after(row[0], enabled_at):
+        return False
+    try:
+        return (_local_datetime(prompt_time) > _local_datetime(enabled_at)
+                and _local_datetime(row[1]) == _local_datetime(prompt_time))
+    except (TypeError, ValueError):
+        return False
+
+
+def _legacy_batches_needing_manual_reconciliation(
+        conn: sqlite3.Connection, enabled_at: str) -> list[str]:
+    required_tables = ('review_auto_enabled', 'review_auto_terminal', 'review_auto_notice',
+                       'review_auto_scheduled_dispatch')
+    if not all(_table_exists(conn, table) for table in required_tables):
+        return []
+    answered = conn.execute("SELECT id,prompt_time FROM batch WHERE state='answered' "
+                            'ORDER BY prompt_time,id').fetchall()
+    if conn.execute("SELECT 1 FROM batch WHERE state='open' LIMIT 1").fetchone():
+        return []
+    try:
+        enabled_boundary = _local_datetime(enabled_at)
+    except ValueError:
+        return []
+
+    manual_batch_ids: list[str] = []
+    all_action_ids: set[str] = set()
+    for batch_id, prompt_time in answered:
+        try:
+            if _local_datetime(prompt_time) >= enabled_boundary:
+                return []
+        except ValueError:
+            return []
+        if conn.execute('SELECT 1 FROM review_auto_terminal WHERE batch_id=?',
+                         (batch_id,)).fetchone():
+            continue
+        if (conn.execute('SELECT 1 FROM review_auto_enabled WHERE batch_id=?',
+                         (batch_id,)).fetchone()
+                or conn.execute("SELECT 1 FROM review_auto_notice WHERE batch_id=? "
+                                "AND status IN ('sending','unknown')", (batch_id,)).fetchone()
+                or conn.execute("SELECT 1 FROM dispatch WHERE id=? "
+                                "AND status IN ('prepared','sending','unknown')", (batch_id,)).fetchone()
+                or _current_scheduler_dispatch(conn, batch_id, enabled_at)
+                or _current_scheduler_batch(conn, batch_id, prompt_time, enabled_at)):
+            continue
+        items = conn.execute('SELECT ordinal,action_ids FROM item WHERE batch_id=? ORDER BY ordinal',
+                             (batch_id,)).fetchall()
+        resolutions = conn.execute(
+            'SELECT ordinal,action_id,decision,reply_message_id,status,external_task_id '
+            'FROM resolution WHERE batch_id=? ORDER BY ordinal', (batch_id,)
+        ).fetchall()
+        replies = conn.execute('SELECT message_id,source FROM reply WHERE batch_id=?',
+                               (batch_id,)).fetchall()
+        if (not items or len(items) != len(resolutions)
+                or [row[0] for row in items] != list(range(1, len(items) + 1))
+                or [row[0] for row in resolutions] != [row[0] for row in items]
+                or len(replies) != 1 or replies[0][1] != 'chat'):
+            continue
+        action_ids: set[str] = set()
+        valid = True
+        for item, resolution in zip(items, resolutions, strict=True):
+            ordinal, encoded_ids = item
+            resolution_ordinal, action_id, decision, reply_id, status, task_id = resolution
+            try:
+                source_ids = json.loads(encoded_ids)
+            except (TypeError, json.JSONDecodeError):
+                valid = False
+                break
+            if (resolution_ordinal != ordinal or not isinstance(source_ids, list)
+                    or not source_ids or not all(isinstance(value, str) and value for value in source_ids)
+                    or len(source_ids) != len(set(source_ids)) or action_id not in source_ids
+                    or action_id in action_ids or decision not in ('create', 'ignore')
+                    or status != 'applied' or reply_id != replies[0][0]):
+                valid = False
+                break
+            action_ids.update(source_ids)
+            if decision == 'create':
+                if not isinstance(task_id, str) or not task_id.strip():
+                    valid = False
+                    break
+            elif task_id is not None:
+                valid = False
+                break
+        if not valid or not action_ids or action_ids.intersection(all_action_ids):
+            continue
+        all_action_ids.update(action_ids)
+        manual_batch_ids.append(batch_id)
+    return manual_batch_ids
+
+
+def _next_nonterminal_batch(conn: sqlite3.Connection, *,
+                            excluded_batch_ids: list[str] | None = None
+                            ) -> tuple[str, str, str] | None:
+    terminal_filter = ''
     if _table_exists(conn, 'review_auto_terminal'):
-        row = conn.execute('''
-            SELECT b.id
-            FROM batch AS b
-            JOIN review_auto_enabled AS enabled ON enabled.batch_id=b.id
-            LEFT JOIN review_auto_terminal AS terminal ON terminal.batch_id=b.id
-            WHERE b.state='answered' AND terminal.batch_id IS NULL
-            ORDER BY b.prompt_time,b.id LIMIT 1
-        ''').fetchone()
-    else:
-        row = conn.execute('''
-            SELECT b.id
-            FROM batch AS b
-            JOIN review_auto_enabled AS enabled ON enabled.batch_id=b.id
-            WHERE b.state='answered'
-            ORDER BY b.prompt_time,b.id LIMIT 1
-        ''').fetchone()
-    return row[0] if row else None
+        terminal_filter = '''
+            AND NOT EXISTS (
+                SELECT 1 FROM review_auto_terminal AS terminal
+                WHERE terminal.batch_id=batch.id
+            )
+        '''
+    excluded = excluded_batch_ids or []
+    excluded_filter = ''
+    if excluded:
+        excluded_filter = 'AND batch.id NOT IN (' + ','.join('?' for _ in excluded) + ')'
+    row = conn.execute(f'''
+        SELECT batch.id,batch.state,batch.prompt_time
+        FROM batch
+        WHERE batch.state IN ('open','answered') {terminal_filter}
+        {excluded_filter}
+        ORDER BY batch.prompt_time,batch.id LIMIT 1
+    ''', tuple(excluded)).fetchone()
+    return tuple(row) if row else None
 
 
 def _seen_action_ids(conn: sqlite3.Connection) -> set[str]:
@@ -555,6 +673,7 @@ def run_tick(conn: sqlite3.Connection, gateway: Any, *, today: date,
     frozen source rows. ``sender`` is called only after an atomic dispatch claim.
     ``history_reader`` must return a complete bounded read of that same DM.
     """
+    return {'status': 'scheduler_disabled_personal_todo_mode'}
     ensure_schema(conn)
     enabled = conn.execute('SELECT enabled_at,scan_day FROM review_auto_schedule WHERE schedule_key=?',
                            (SCHEDULE_KEY,)).fetchone()
@@ -564,11 +683,19 @@ def run_tick(conn: sqlite3.Connection, gateway: Any, *, today: date,
     pending = _pending_dispatch(conn)
     if pending:
         batch_id, dispatch_status = pending
+        if not _current_scheduler_dispatch(conn, batch_id, enabled[0]):
+            is_scheduled = conn.execute(
+                'SELECT 1 FROM review_auto_scheduled_dispatch WHERE batch_id=?',
+                (batch_id,),
+            ).fetchone()
+            return {
+                'status': 'unmanaged_dispatch_pending' if is_scheduled
+                else 'manual_dispatch_pending',
+                'batch': batch_id,
+            }
         auto = conn.execute('SELECT 1 FROM review_auto_scheduled_dispatch WHERE batch_id=?',
                             (batch_id,)).fetchone()
         if dispatch_status == 'prepared':
-            if not auto:
-                return {'status': 'manual_dispatch_pending', 'batch': batch_id}
             return _attempt_auto_dispatch(conn, batch_id, bot_open_id, preflight,
                                           sender, history_reader, card_sender)
         auto = conn.execute('SELECT 1 FROM review_auto_scheduled_dispatch WHERE batch_id=?',
@@ -576,38 +703,40 @@ def run_tick(conn: sqlite3.Connection, gateway: Any, *, today: date,
         delivery = _reconcile(conn, batch_id, bot_open_id, history_reader)
         return _dispatch_result(batch_id, delivery, card_sender if auto else None)
 
-    open_batch = conn.execute("SELECT id FROM batch WHERE state='open' ORDER BY prompt_time,id LIMIT 1").fetchone()
-    if open_batch:
-        batch_id = open_batch[0]
-        card_delivery = None
-        auto = conn.execute('SELECT 1 FROM review_auto_scheduled_dispatch WHERE batch_id=?',
-                            (batch_id,)).fetchone()
-        delivered = conn.execute('SELECT 1 FROM dispatch WHERE id=? AND status=?',
-                                  (batch_id, 'delivered')).fetchone()
-        if auto and delivered and card_sender is not None:
-            card_delivery = _card_delivery_outcome(batch_id, card_sender)
+    manual_batch_ids = _legacy_batches_needing_manual_reconciliation(conn, enabled[0])
+    nonterminal_batch = _next_nonterminal_batch(conn, excluded_batch_ids=manual_batch_ids)
+    if nonterminal_batch:
+        batch_id, batch_state, prompt_time = nonterminal_batch
+        if not _current_scheduler_batch(conn, batch_id, prompt_time, enabled[0]):
+            return {'status': 'unmanaged_batch_pending', 'batch': batch_id}
+        if batch_state == 'open':
+            card_delivery = None
+            auto = conn.execute('SELECT 1 FROM review_auto_scheduled_dispatch WHERE batch_id=?',
+                                (batch_id,)).fetchone()
+            delivered = conn.execute('SELECT 1 FROM dispatch WHERE id=? AND status=?',
+                                     (batch_id, 'delivered')).fetchone()
+            if auto and delivered and card_sender is not None:
+                card_delivery = _card_delivery_outcome(batch_id, card_sender)
+            if advance_batch is not None:
+                try:
+                    outcome = advance_batch(batch_id)
+                except Exception:
+                    result = {'status': 'open_batch_advance_failed', 'batch': batch_id}
+                else:
+                    result = {'status': 'open_batch_advanced', 'batch': batch_id, 'result': outcome}
+            else:
+                result = {'status': 'open_batch_pending', 'batch': batch_id}
+            if card_delivery is not None:
+                result['card_delivery'] = card_delivery
+            return result
+
         if advance_batch is not None:
             try:
                 outcome = advance_batch(batch_id)
             except Exception:
-                result = {'status': 'open_batch_advance_failed', 'batch': batch_id}
-            else:
-                result = {'status': 'open_batch_advanced', 'batch': batch_id, 'result': outcome}
-        else:
-            result = {'status': 'open_batch_pending', 'batch': batch_id}
-        if card_delivery is not None:
-            result['card_delivery'] = card_delivery
-        return result
-
-    answered_batch = _active_answered_batch(conn)
-    if answered_batch:
-        if advance_batch is not None:
-            try:
-                outcome = advance_batch(answered_batch)
-            except Exception:
-                return {'status': 'answered_batch_advance_failed', 'batch': answered_batch}
-            return {'status': 'answered_batch_advanced', 'batch': answered_batch, 'result': outcome}
-        return {'status': 'answered_batch_pending', 'batch': answered_batch}
+                return {'status': 'answered_batch_advance_failed', 'batch': batch_id}
+            return {'status': 'answered_batch_advanced', 'batch': batch_id, 'result': outcome}
+        return {'status': 'answered_batch_pending', 'batch': batch_id}
 
     try:
         scan_day = date.fromisoformat(enabled[1])
@@ -651,6 +780,8 @@ def run_tick(conn: sqlite3.Connection, gateway: Any, *, today: date,
             return {'status': 'dispatch_queue_failed'}
         result = _attempt_auto_dispatch(conn, batch_id, bot_open_id, preflight,
                                         sender, history_reader, card_sender)
+        if manual_batch_ids:
+            result['needs_manual_reconciliation'] = len(manual_batch_ids)
         if rejected_action_ids:
             result['rejected_action_ids'] = list(dict.fromkeys(rejected_action_ids))
         if retry_action_ids:
@@ -750,6 +881,8 @@ def run_tick(conn: sqlite3.Connection, gateway: Any, *, today: date,
     if pending_retries:
         result = {'status': 'review_items_retrying', 'day': pending_retries[0][0],
                   'retry_action_ids': [row[1] for row in pending_retries]}
+        if manual_batch_ids:
+            result['needs_manual_reconciliation'] = len(manual_batch_ids)
         if scan_day <= today:
             result['next_day'] = scan_day.isoformat()
         if rejected_action_ids:
@@ -761,5 +894,8 @@ def run_tick(conn: sqlite3.Connection, gateway: Any, *, today: date,
                 'action_ids': list(dict.fromkeys(rejected_action_ids))}
     if scan_day <= today and not today_processed:
         return {'status': 'review_scan_deferred', 'next_day': scan_day.isoformat()}
-    return {'status': 'idle'}
+    result = {'status': 'idle'}
+    if manual_batch_ids:
+        result['needs_manual_reconciliation'] = len(manual_batch_ids)
+    return result
 

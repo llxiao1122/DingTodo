@@ -45,8 +45,8 @@ def test_event_replay_uses_real_resolver_and_causal_simulated_ledger():
                'messages':[first,{**first,'message_id':'follow','create_time':'2026-09-30 10:01:00','text':'同一项库存核对工作也请于2026-09-30前完成，明天完成。'}]}
     out = replay_event_worker_day(payload, resolver=resolver)
 
-    assert [p['decision'] for p in out['plans']] == ['CREATE','IGNORE']
-    assert out['plans'][1]['reason'] == 'jev_v2_same_work_already_exists'
+    assert [p['decision'] for p in out['plans']] == ['CREATE','REVIEW']
+    assert out['plans'][1]['reason'] == 'jev_v2_exact_business_check_unavailable'
     assert len(requests) >= 3
     assert 'business_candidates' in requests[-1]['state']
     assert '请于2026-09-30前完成库存核对工作。明天完成。' in requests[-1]['state']
@@ -114,7 +114,7 @@ def test_event_replay_carries_only_arrived_verified_notice_context_and_preserves
         "self_authored_notice", "self_authored_pure_person_mention", "self_notice_supporting_artifact"
     ]
     assert calls == []
-    assert result["summary"]["llm_calls"] == 0
+    assert "llm_calls" not in result["summary"]
     assert result["summary"]["semantic_fallback_calls"] == 0
     assert result["summary"]["title_field_calls"] == 0
     assert result["summary"]["date_role_fallback_calls"] == 0

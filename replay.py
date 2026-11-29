@@ -127,7 +127,6 @@ def replay_event_worker_day(payload: dict[str, Any], *, resolver: Any = None, se
     )
     result["simulated_ledger"] = [{k: v for k, v in a.items() if k != "external_task_id"} for a in result.get("simulated_ledger", [])]
     result["summary"].update({
-        "llm_calls": processor.stats["llm_calls"],
         "semantic_fallback_calls": processor.stats["semantic_fallback_calls"],
         "semantic_fallback_succeeded": processor.stats["semantic_fallback_succeeded"],
         "semantic_fallback_failed": processor.stats["semantic_fallback_failed"],

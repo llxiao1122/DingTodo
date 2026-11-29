@@ -107,9 +107,6 @@ def switch(
             raise RuntimeError('rollback_previous_state_restore_failed') from failures[0]
 
     try:
-        for timer, active in timer_states.items():
-            if active:
-                platform.stop(timer)
         with lock:
             verify_bundle()
             if any(platform.read_override(path) != content for path, content in originals.items()):
@@ -123,6 +120,11 @@ def switch(
                 raise RuntimeError('stream_state_changed_during_preflight')
             if any(platform.is_active(unit) for unit in ONESHOTS):
                 raise RuntimeError('oneshot_running')
+            # The shared work lock must be held before stopping timers. If the
+            # lock is missing, unsafe, or busy, the live schedule stays intact.
+            for timer, active in timer_states.items():
+                if active:
+                    platform.stop(timer)
             try:
                 for service in selected_services:
                     if service_states[service]:

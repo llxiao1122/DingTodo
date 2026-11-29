@@ -131,7 +131,7 @@ def test_business_uncertain_fallback_failure_keeps_review_reason_owner_and_no_hi
     plan = processor.process_batch([_event()])[0]
 
     assert len(jev_calls) == 1
-    assert processor.stats["llm_calls"] == 1
+    assert "llm_calls" not in processor.stats
     assert processor.stats["semantic_fallback_calls"] == 1
     assert processor.stats["semantic_fallback_succeeded"] == 0
     assert processor.stats["semantic_fallback_failed"] == 1
@@ -339,7 +339,7 @@ def test_invalid_jev_date_choice_does_not_replace_source_validated_due():
     plan = processor.process_batch([event])[0]
 
     assert len(calls) == 1
-    assert processor.stats["llm_calls"] == 1
+    assert "llm_calls" not in processor.stats
     assert plan["decision"] == "REVIEW"
     assert plan["route_owner"] == "苗笑天"
     assert plan["assignment_audit"]["handover_source"] == "user_confirmed_month_anchor"

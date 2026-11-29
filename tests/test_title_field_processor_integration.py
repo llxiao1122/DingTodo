@@ -348,9 +348,9 @@ def test_causal_replay_counts_real_title_attempts_and_separates_source_and_busin
 
     result = replay_event_worker_day(payload, resolver=semantic, title_resolver=compiler)
 
-    assert [plan["decision"] for plan in result["plans"]] == ["CREATE", "IGNORE", "IGNORE"]
+    assert [plan["decision"] for plan in result["plans"]] == ["CREATE", "IGNORE", "REVIEW"]
     assert result["plans"][1]["reason"] == "source_already_processed"
-    assert result["plans"][2]["reason"] == "jev_v2_same_work_already_exists"
+    assert result["plans"][2]["reason"] == "jev_v2_exact_business_check_unavailable"
     assert len(jev_requests) == 2
     second_state = json.loads(jev_requests[1]["state"])
     assert second_state["business_candidates"]

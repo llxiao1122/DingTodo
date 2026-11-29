@@ -7,8 +7,8 @@ from typing import Any, Callable
 
 import pymysql
 
-from workflows.polardb_work_writer.db import connect_writer
-from workflows.polardb_work_writer.policy import (
+from .db import connect_writer
+from .policy import (
     InvalidWriteRequest,
     cursor_is_not_behind,
     local_datetime,
@@ -31,7 +31,7 @@ class WorkWriter:
     REQUIRED_OPERATIONS = frozenset({
         "record_message", "claim_action", "claim_child_action", "save_action_result",
         "save_assignment_audit", "link_external_task", "advance_scan_state",
-        "resolve_review_ignore", "claim_review_create", "repair_review_duplicate_family",
+        "resolve_review_ignore", "claim_review_create", "claim_pi_review_create", "restore_unstarted_pi_claim", "repair_review_duplicate_family",
         "detach_review_duplicate_action",
     })
 
@@ -168,8 +168,10 @@ class WorkWriter:
             return self._review_area_duty(conn, request)
         if operation == "resolve_review_ignore":
             return self._resolve_review_action(conn, request, "IGNORED")
-        if operation == "claim_review_create":
+        if operation in {"claim_review_create", "claim_pi_review_create"}:
             return self._resolve_review_action(conn, request, "CLAIMED")
+        if operation == "restore_unstarted_pi_claim":
+            return self._restore_unstarted_pi_claim(conn, request)
         if operation == "repair_review_duplicate_family":
             return self._repair_review_duplicate_family(conn, request)
         if operation == "detach_review_duplicate_action":
@@ -203,6 +205,18 @@ class WorkWriter:
                     or row.get("duplicate_of_action_id") not in (None, "")
                     or row.get("parent_action_id") not in (None, "")):
                 raise WriteError("review_action_changed_or_linked")
+            if request.get('operation') == 'claim_pi_review_create':
+                from hashlib import sha256
+                cur.execute('SELECT text FROM message_inbox WHERE conversation_id=%s AND message_id=%s FOR UPDATE',
+                            (request['conversation_id'], request['message_id']))
+                source = cur.fetchone()
+                if (not source or not isinstance(source.get('text'), str)
+                        or sha256(source['text'].encode('utf-8')).hexdigest() != request['source_sha256']):
+                    raise WriteError('pi_claim_source_changed')
+                cur.execute('INSERT INTO message_action_pi_takeover (action_id, previous_version, source_sha256, evidence) '
+                            'VALUES (%s,%s,%s,%s)', (row['id'], row['updated_at'], request['source_sha256'], _json(request['pi_evidence'])))
+                if cur.rowcount != 1:
+                    raise WriteError('pi_claim_evidence_not_appended')
             cur.execute("UPDATE message_action SET status=%s, last_error=NULL WHERE id=%s AND status=%s",
                         (target, request["action_id"], "REVIEW"))
             if cur.rowcount != 1:
@@ -213,6 +227,30 @@ class WorkWriter:
         if not result or result.get("status") != target:
             raise WriteError("review_action_readback_failed")
         return {"action_id": request["action_id"], "row": result}
+
+    @staticmethod
+    def _restore_unstarted_pi_claim(conn: Any, request: dict[str, Any]) -> dict[str, Any]:
+        if request['action_id'] != 1008:
+            raise WriteError('restore_scope_mismatch')
+        with conn.cursor() as cur:
+            cur.execute('SELECT * FROM message_action WHERE id=%s FOR UPDATE', (request['action_id'],))
+            row = cur.fetchone()
+            if (not row or row['action_key'] != 'todo' or row['status'] != 'CLAIMED'
+                    or row['conversation_id'] != request['conversation_id'] or row['message_id'] != request['message_id']
+                    or row['updated_at'] != request['expected_updated_at'] or row['business_key'] != request['expected_business_key']
+                    or any(row.get(k) not in (None, '') for k in ('external_task_id', 'todo_id', 'duplicate_of_action_id', 'parent_action_id', 'claimed_at', 'last_error'))
+                    or row['attempt_count'] != 0 or not row.get('rule_audit')):
+                raise WriteError('restore_claim_changed_or_started')
+            reason = 'pi_unstarted_claim_restored: immutable_assignment_audit_conflict_before_create'
+            cur.execute('UPDATE message_action SET status=%s,last_error=%s WHERE id=%s AND updated_at=%s',
+                        ('REVIEW', reason, row['id'], row['updated_at']))
+            if cur.rowcount != 1:
+                raise WriteError('restore_claim_update_not_unique')
+            cur.execute('SELECT id,status,last_error,external_task_id,rule_audit FROM message_action WHERE id=%s', (row['id'],))
+            restored = cur.fetchone()
+            if not restored or restored['status'] != 'REVIEW' or restored['rule_audit'] != row['rule_audit']:
+                raise WriteError('restore_claim_readback_mismatch')
+            return {'action_id': row['id'], 'row': restored}
 
     @staticmethod
     def _repair_review_duplicate_family(conn: Any, request: dict[str, Any]) -> dict[str, Any]:
@@ -510,7 +548,8 @@ class WorkWriter:
                         "row": row,
                     }
                 if (
-                    existing.get("status") == "REVIEW"
+                    request.get('allow_review_reclaim', True)
+                    and existing.get("status") == "REVIEW"
                     and request["status"] == "CLAIMED"
                     and not existing.get("external_task_id")
                 ):

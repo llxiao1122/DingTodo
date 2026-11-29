@@ -79,6 +79,8 @@ def reconcile(conn, args, ctx):
 
 
 def run(conn, args):
+    if args.mode == 'send':
+        raise ValueError('review_chat_dispatch_disabled_personal_todo_mode')
     ctx = verify_context(conn, args)
     if args.mode == 'reconcile':
         return {'status': reconcile(conn, args, ctx)}

@@ -8,7 +8,7 @@ remote read-back.
 
 from __future__ import annotations
 
-from datetime import date, datetime, time, timedelta
+from datetime import date, datetime, time, timedelta, timezone
 import hashlib
 import re
 from typing import Any, Iterable
@@ -69,6 +69,8 @@ ACTION_TERMS = (
     "处理",
     "推进",
     "开展",
+    "准备",
+    "交付",
     "参加",
     "收集",
     "验收",
@@ -95,6 +97,9 @@ COMPLETION_PREFIXES = (
     "已盘点",
     "已落实",
     "已跟进",
+)
+_FOLLOWUP_AFTER_COMPLETION_RE = re.compile(
+    r"(?:后续|接下来|随后|之后|还需|还要|仍需|尚需|下一步|请再|另外|会前|会后|准备|下周|本周|明天|后天|周[一二三四五六日天])"
 )
 LOCAL_WORKGROUP_SOURCE_GROUPS = frozenset(
     {
@@ -196,6 +201,19 @@ def _is_completion_report(text: str) -> bool:
     if compact.strip("。！! ") in {"无问题", "未发现问题", "排查无问题", "已排查无问题"}:
         return True
     return any(compact.startswith(prefix) for prefix in COMPLETION_PREFIXES)
+
+
+def _completion_report_has_followup(text: str) -> bool:
+    """Keep a completion notice actionable when it also asks for future work."""
+    compact = normalize_text(text)
+    compact = re.sub(r"@[^\s]+(?:\([^)]*\))?", "", compact)
+    prefix = next((item for item in COMPLETION_PREFIXES if compact.startswith(item)), None)
+    if prefix is None:
+        return False
+    remaining = compact[len(prefix):]
+    if not _FOLLOWUP_AFTER_COMPLETION_RE.search(remaining):
+        return False
+    return any(term in remaining for term in ACTION_TERMS)
 
 
 _CLOCK_COLON_RE = re.compile(
@@ -306,10 +324,16 @@ _DATE_CANDIDATE_RE = re.compile(
     r"20\d{2}[-年]\d{1,2}[-月]\d{1,2}日?"
     r"|(?<!\d)\d{1,2}月\d{1,2}日"
     r"|后天|明天|今天|今日|当天|本日"
+    r"|(?:下周|下星期)(?:星期|周)?[一二三四五六日天]|星期[一二三四五六日天]|周[一二三四五六日天]"
 )
 _EXPLICIT_DATE_CANDIDATE_RE = re.compile(
     r"^(?:20\d{2}[-年]\d{1,2}[-月]\d{1,2}日?|\d{1,2}月\d{1,2}日)$"
 )
+_WEEKDAY_CANDIDATE_RE = re.compile(
+    r"^(?:(?P<next>下周|下星期)(?:星期|周)?(?P<next_weekday>[一二三四五六日天])|"
+    r"(?:星期|周)(?P<weekday>[一二三四五六日天]))$"
+)
+_WEEKDAY_INDEX = {"一": 0, "二": 1, "三": 2, "四": 3, "五": 4, "六": 5, "日": 6, "天": 6}
 _SCHEDULED_EVENT_RE = re.compile(
     r"^\s*(?:将\s*)?"
     r"(?:(?:对|就)[^，,。；;！？\n]{1,16}?\s*)?"
@@ -335,7 +359,13 @@ def has_competing_assessment_cutoff(text: str) -> bool:
     return False
 
 
-def extract_due_candidates(text: str, run_date: date, *, include_context: bool = False) -> list[dict[str, str]]:
+def extract_due_candidates(
+    text: str,
+    run_date: date,
+    *,
+    include_context: bool = False,
+    reference_time: datetime | None = None,
+) -> list[dict[str, str]]:
     """Return only source-derived, Gregorian-validated candidate deadlines."""
     seen: set[tuple[str, str]] = set()
     result: list[dict[str, str]] = []
@@ -350,6 +380,14 @@ def extract_due_candidates(text: str, run_date: date, *, include_context: bool =
     segment_spans.append((segment_start, len(source), source[segment_start:]))
     for segment_start, _, segment in segment_spans:
         dates = list(_DATE_CANDIDATE_RE.finditer(segment))
+        segment_has_effective = bool(
+            re.search(r"(?:生效|终止|停止|暂停|启用|恢复|开始值守)", segment)
+        )
+        segment_has_deadline = bool(re.search(
+            r"(?:截止|截至|最晚|下班前|前.{0,18}(?:完成|反馈|回复|提交|上报|更新|落实|核对|检查|核查|核验|核实|排查|统计)|务必在|须在)",
+            segment,
+        ))
+        mixed_effective_deadline_segment = segment_has_effective and segment_has_deadline
         clocks: dict[tuple[int, int], re.Match[str]] = {}
         for pattern in (_CLOCK_COLON_RE, _CLOCK_POINT_RE):
             for match in pattern.finditer(segment):
@@ -357,11 +395,6 @@ def extract_due_candidates(text: str, run_date: date, *, include_context: bool =
         clock_matches = sorted(clocks.values(), key=lambda item: item.start())
         for index, match in enumerate(dates):
             token = match.group(0)
-            due_date = parse_due_date(token, run_date)
-            if due_date is None:
-                if _EXPLICIT_DATE_CANDIDATE_RE.fullmatch(token):
-                    raise ValueError("invalid_due_date_candidate")
-                continue
             next_date_start = dates[index + 1].start() if index + 1 < len(dates) else len(segment)
             clock_match = next(
                 (
@@ -371,6 +404,35 @@ def extract_due_candidates(text: str, run_date: date, *, include_context: bool =
                 ),
                 None,
             )
+            weekday_match = _WEEKDAY_CANDIDATE_RE.fullmatch(token)
+            if weekday_match is not None:
+                left = segment[max(0, match.start() - 24):match.start()]
+                right = segment[match.end():min(len(segment), match.end() + 36)]
+                deadline_context = bool(re.search(
+                    r"(?:截止|截至|最晚|下班前|前.{0,18}(?:完成|反馈|回复|提交|上报|更新|落实|核对)|务必在|须在)",
+                    left + right,
+                ))
+                if reference_time is None or clock_match is None or not deadline_context:
+                    continue
+                anchor = reference_time
+                if anchor.tzinfo is None:
+                    anchor_date = anchor.date()
+                else:
+                    anchor_date = anchor.astimezone(timezone(timedelta(hours=8))).date()
+                weekday = _WEEKDAY_INDEX[
+                    weekday_match.group("next_weekday") or weekday_match.group("weekday")
+                ]
+                if weekday_match.group("next"):
+                    due_day = anchor_date - timedelta(days=anchor_date.weekday()) + timedelta(days=7 + weekday)
+                else:
+                    due_day = anchor_date + timedelta(days=(weekday - anchor_date.weekday()) % 7)
+                due_date = due_day.isoformat()
+            else:
+                due_date = parse_due_date(token, run_date)
+                if due_date is None:
+                    if _EXPLICIT_DATE_CANDIDATE_RE.fullmatch(token):
+                        raise ValueError("invalid_due_date_candidate")
+                    continue
             due_time = time(18, 0)
             if clock_match is not None:
                 due_time = _parse_clock_time(clock_match.group(0))
@@ -392,20 +454,31 @@ def extract_due_candidates(text: str, run_date: date, *, include_context: bool =
                 candidate["source_span_end"] = leading_whitespace + segment_start + span_end
                 # Only assign a role when the date's local clause provides clear
                 # evidence. Whole-segment keywords mislabel unrelated dates.
-                left = segment[max(0, match.start() - 24):match.start()]
-                right = segment[match.end():min(len(segment), match.end() + 36)]
+                role_delimiters = "，,；;\n"
+                left_bounds = [segment.rfind(mark, 0, match.start()) for mark in role_delimiters]
+                right_bounds = [segment.find(mark, match.end()) for mark in role_delimiters]
+                left_boundary = max(left_bounds, default=-1) + 1
+                right_boundary = min(
+                    (boundary for boundary in right_bounds if boundary >= 0),
+                    default=len(segment),
+                )
+                left = segment[max(left_boundary, match.start() - 24):match.start()]
+                right = segment[match.end():min(right_boundary, match.end() + 36)]
                 role_context = left + right
                 effective = bool(re.search(r"(?:生效|终止|停止|暂停|启用|恢复|开始值守)", role_context))
-                deadline = bool(re.search(r"(?:截止|截至|最晚|下班前|前.{0,18}(?:完成|反馈|回复|提交|上报|更新|落实|核对)|务必在|须在)",role_context))
+                deadline = bool(re.search(r"(?:截止|截至|最晚|下班前|前.{0,18}(?:完成|反馈|回复|提交|上报|更新|落实|核对|检查|核查|核验|核实|排查|统计)|务必在|须在)",role_context))
                 historical = bool(re.search(r"(?:联单时间|联单日期|处置日期|处置时间)", role_context))
                 # Keep this a local date-plus-event construction; arbitrary
                 # inspection words elsewhere in the clause do not change a
                 # parser-unknown date into an event date.
-                scheduled_event = bool(_SCHEDULED_EVENT_RE.match(right))
+                scheduled_event = bool(
+                    _SCHEDULED_EVENT_RE.match(right)
+                    or re.search(r"(?:会议|开会|碰头|例会)", role_context)
+                )
                 conflicting_roles = (
                     (effective and deadline)
+                    or mixed_effective_deadline_segment
                     or (historical and (effective or deadline or scheduled_event))
-                    or (scheduled_event and deadline)
                 )
                 candidate["role"] = (
                     "unknown" if conflicting_roles
@@ -815,8 +888,11 @@ def plan_message(
         result.update(decision="IGNORE", reason="test_message")
         return result
     if text and _is_completion_report(text):
-        result.update(decision="IGNORE", reason="completion_report")
-        return result
+        if not _completion_report_has_followup(text):
+            result.update(decision="IGNORE", reason="completion_report")
+            return result
+        result.update(decision="REVIEW", reason="completion_report_with_followup")
+        result["warnings"].append("completion_report_with_followup")
     awareness_notice = confirmed_rule_id == "D"
     if text and not _has_substantive_work_object(text):
         result.update(decision="IGNORE", reason="no_action_signal")

@@ -132,12 +132,90 @@ class StateError(RuntimeError):
     """Durable listener state is unreadable or unsafe; fail closed."""
 
 
+_SAFE_LOG_STATS_COUNT_KEYS = frozenset({
+    "received", "target_messages", "ignored", "review", "create", "errors",
+    "external_todos_created", "ledger_writes", "unmatched_events",
+    "semantic_fallback_calls", "semantic_fallback_succeeded", "semantic_fallback_failed",
+})
+_SAFE_LOG_RESOLVER_CODES = frozenset({
+    'codex_invalid_response',
+    'codex_missing_response_text',
+    'codex_returned_non_json',
+    'codex_runtime_failed',
+    'codex_runtime_incomplete',
+    'codex_runtime_initialization_failed',
+    'date_role_candidate_invalid',
+    'date_role_candidate_set_too_large',
+    'date_role_candidates_invalid',
+    'date_role_fallback_evidence_invalid',
+    'date_role_fallback_identifiers_invalid',
+    'date_role_fallback_keys_invalid',
+    'date_role_fallback_schema_invalid',
+    'date_role_invalid_response',
+    'date_role_redaction_incomplete',
+    'date_role_resolver_contract_only',
+    'date_role_returned_non_json',
+    'date_role_runtime_failed',
+    'date_role_runtime_incomplete',
+    'date_role_source_evidence_incomplete',
+    'date_role_source_incomplete',
+    'deepseek_invalid_response',
+    'deepseek_transport_failed',
+    'jev_api_key_unavailable',
+    'jev_date_candidate_invalid',
+    'jev_invalid_response',
+    'jev_redaction_incomplete',
+    'jev_transport_failed',
+    'jev_v2_answer_schema_invalid',
+    'jev_v2_candidate_invalid',
+    'jev_v2_ineligible_plan',
+    'jev_v2_policy_context_invalid',
+    'jev_v2_probability_invalid',
+    'jev_v2_source_incomplete',
+    'jev_v2_source_invalid',
+    'llm_cannot_override',
+    'llm_command_failed',
+    'llm_result_has_no_completion',
+    'llm_result_must_be_object',
+    'llm_returned_non_json',
+    'semantic_fallback_business_candidate_incomplete',
+    'semantic_fallback_business_candidate_invalid',
+    'semantic_fallback_date_candidate_invalid',
+    'semantic_fallback_due_candidate_missing',
+    'semantic_fallback_due_key_invalid',
+    'semantic_fallback_enum_invalid',
+    'semantic_fallback_evidence_invalid',
+    'semantic_fallback_match_invalid',
+    'semantic_fallback_policy_context_invalid',
+    'semantic_fallback_redaction_incomplete',
+    'semantic_fallback_schema_invalid',
+    'semantic_fallback_source_incomplete',
+    'semantic_fallback_source_invalid',
+    'semantic_fallback_title_incomplete',
+    'semantic_fallback_title_invalid',
+    'title_compiler_invalid_title',
+    'title_compiler_replan_incomplete',
+    'title_field_evidence_invalid',
+    'title_field_invalid',
+    'title_field_schema_invalid',
+    'title_field_unredacted_or_placeholder',
+    'title_redaction_incomplete',
+    'title_returned_non_json',
+    'title_runtime_failed',
+    'title_runtime_incomplete',
+    'title_source_incomplete',
+})
+_SAFE_LOG_RESOLVER_STAGES = frozenset({"transport", "schema", "validation"})
+_SAFE_LOG_JEV_TRANSPORT_CATEGORIES = frozenset({
+    "connection", "dns", "http_status", "network", "other", "timeout", "tls",
+})
+
 def safe_log(record: dict[str, Any]) -> None:
     """Emit only caller-constructed status fields; never serialize event/provider data."""
     safe: dict[str, Any] = {}
     statuses = {"listener_started", "listener_starting", "listener_ready", "subscriber_unavailable",
                 "SMOKE_COMPLETE", "COMPLETED", "REVIEW", "SKIPPED", "IDLE", "DEFERRED",
-                "UNKNOWN", "BLOCKED", "PARITY_UNAVAILABLE"}
+                "UNKNOWN", "BLOCKED", "PARITY_UNAVAILABLE", "shadow_replay_gates_validated"}
     status = record.get("status")
     if isinstance(status, str) and status in statuses:
         safe["status"] = status
@@ -150,6 +228,12 @@ def safe_log(record: dict[str, Any]) -> None:
             safe[key] = value
     if isinstance(record.get("parity_observer_enabled"), bool):
         safe["parity_observer_enabled"] = record["parity_observer_enabled"]
+    for key in (
+        "shadow_read_only", "ledger_disabled", "external_writes_disabled",
+        "todo_events_disabled", "judgment_enabled",
+    ):
+        if isinstance(record.get(key), bool):
+            safe[key] = record[key]
     if isinstance(record.get("delivery_coverage"), str) and record.get("delivery_coverage") in {
         "unverified_by_ready_marker", "observed_events_only",
     }:
@@ -157,6 +241,38 @@ def safe_log(record: dict[str, Any]) -> None:
     reason = record.get("reason")
     if isinstance(reason, str) and re.fullmatch(r"[A-Za-z0-9_]{1,80}", reason):
         safe["reason"] = reason
+    stats = record.get("stats")
+    if isinstance(stats, dict):
+        safe_stats: dict[str, Any] = {}
+        for key in _SAFE_LOG_STATS_COUNT_KEYS:
+            value = stats.get(key)
+            if type(value) is int and value >= 0:
+                safe_stats[key] = value
+        raw_jev_errors = stats.get("jev_error_counts")
+        if isinstance(raw_jev_errors, dict):
+            safe_jev_errors: dict[str, dict[str, int]] = {}
+            for code, stage_counts in raw_jev_errors.items():
+                if code not in _SAFE_LOG_RESOLVER_CODES or not isinstance(stage_counts, dict):
+                    continue
+                safe_stages: dict[str, int] = {}
+                for stage, count in stage_counts.items():
+                    if stage in _SAFE_LOG_RESOLVER_STAGES and type(count) is int and count > 0:
+                        safe_stages[stage] = count
+                if safe_stages:
+                    safe_jev_errors[code] = safe_stages
+            if safe_jev_errors:
+                safe_stats["jev_error_counts"] = safe_jev_errors
+        raw_transport_counts = stats.get("jev_transport_error_counts")
+        if isinstance(raw_transport_counts, dict):
+            safe_transport_counts = {
+                category: count
+                for category, count in raw_transport_counts.items()
+                if category in _SAFE_LOG_JEV_TRANSPORT_CATEGORIES and type(count) is int and count > 0
+            }
+            if safe_transport_counts:
+                safe_stats["jev_transport_error_counts"] = safe_transport_counts
+        if safe_stats:
+            safe["stats"] = safe_stats
     print(json.dumps(safe, ensure_ascii=True, sort_keys=True), flush=True)
 
 
@@ -1768,9 +1884,9 @@ class DwsEventTransport:
 
 
 def next_opening_wake(moment: datetime) -> datetime:
-    """Return the next 09:00 local scheduling boundary, without weekday guesses."""
+    """Return the next 09:30 China-time scheduling boundary."""
     local = moment.astimezone(CHINA_TZ) if moment.tzinfo else moment.replace(tzinfo=CHINA_TZ)
-    boundary = local.replace(hour=9, minute=0, second=0, microsecond=0)
+    boundary = local.replace(hour=9, minute=30, second=0, microsecond=0)
     if local >= boundary:
         boundary += timedelta(days=1)
     return boundary
@@ -2398,10 +2514,20 @@ def _argument_parser() -> argparse.ArgumentParser:
     parser.add_argument("--allow-external-writes", action="store_true")
     parser.add_argument("--llm-jev", action="store_true")
     parser.add_argument("--jev-v2-policy", action="store_true")
+    parser.add_argument("--terra-v2-policy", action="store_true")
+    parser.add_argument("--pi-judgment", action="store_true")
     parser.add_argument("--semantic-fallback", action="store_true")
     parser.add_argument("--title-fields", action="store_true")
     parser.add_argument("--date-role-fallback", action="store_true")
     parser.add_argument("--supervised-rollout", action="store_true")
+    parser.add_argument(
+        "--shadow-judgment", action="store_true",
+        help="explicitly allow configured resolvers in a read-only shadow recovery only",
+    )
+    parser.add_argument(
+        "--shadow-replay-outside-window-once", action="store_true",
+        help="allow one shadow recovery to bypass execution/calendar gates",
+    )
     parser.add_argument("--not-before", metavar="RFC3339+08:00")
     parser.add_argument("--resource-dir", default="/root/.hermes/cache/scratch/dingtalk_auto_todo_events")
     return parser
@@ -2413,11 +2539,17 @@ def _worker_argv(args: argparse.Namespace, pending_event_state_dir: str | Path |
     for flag, enabled in (
         ("--write-ledger", args.write_ledger), ("--allow-external-writes", args.allow_external_writes),
         ("--llm-jev", args.llm_jev), ("--jev-v2-policy", args.jev_v2_policy),
+        ("--terra-v2-policy", getattr(args, "terra_v2_policy", False)),
+        ("--pi-judgment", getattr(args, "pi_judgment", False)),
         ("--semantic-fallback", args.semantic_fallback), ("--title-fields", args.title_fields),
         ("--date-role-fallback", args.date_role_fallback), ("--supervised-rollout", args.supervised_rollout),
     ):
         if enabled:
             argv.append(flag)
+    if getattr(args, "shadow_judgment", False):
+        argv.append("--shadow-judgment")
+    if getattr(args, "shadow_replay_outside_window_once", False):
+        argv.append("--shadow-replay-outside-window-once")
     if args.not_before:
         argv.extend(("--not-before", args.not_before))
     if pending_event_state_dir is not None:
@@ -2432,17 +2564,53 @@ def main(argv: list[str] | None = None) -> int:
     args = _argument_parser().parse_args(argv)
     if args.allow_external_writes and (args.mode != "production" or not args.write_ledger):
         _argument_parser().error("external writes require production mode and --write-ledger")
-    if args.llm_jev and args.jev_v2_policy:
-        _argument_parser().error("--llm-jev and --jev-v2-policy are mutually exclusive")
+    policy_resolvers = sum(bool(value) for value in (
+        args.llm_jev, args.jev_v2_policy, getattr(args, "terra_v2_policy", False),
+    ))
+    if policy_resolvers > 1:
+        _argument_parser().error(
+            "--llm-jev, --jev-v2-policy, and --terra-v2-policy are mutually exclusive"
+        )
+    policy_enabled = bool(args.jev_v2_policy or getattr(args, "terra_v2_policy", False))
     native_fallbacks = any((args.semantic_fallback, args.title_fields, args.date_role_fallback))
-    if native_fallbacks and not args.jev_v2_policy:
-        _argument_parser().error("native fallback flags require --jev-v2-policy")
-    if args.supervised_rollout and (args.mode != "production" or not args.jev_v2_policy or not native_fallbacks):
-        _argument_parser().error("--supervised-rollout requires production JevV2 and a native fallback")
+    resolver_flags = any((args.llm_jev, policy_enabled, native_fallbacks))
+    if args.pi_judgment and (resolver_flags or args.supervised_rollout or args.enable_todo_events
+                             or args.mode != 'production' or not args.write_ledger
+                             or not args.allow_external_writes or not args.not_before):
+        _argument_parser().error('--pi-judgment requires a fresh cutoff and durable execution without legacy semantics')
+    if native_fallbacks and not policy_enabled:
+        _argument_parser().error("native fallback flags require --jev-v2-policy or --terra-v2-policy")
+    if args.supervised_rollout and (args.mode != "production" or not policy_enabled or not native_fallbacks):
+        _argument_parser().error("--supervised-rollout requires production policy resolver and a native fallback")
     if args.mode == "production" and native_fallbacks and not args.supervised_rollout:
         _argument_parser().error("production native fallbacks require --supervised-rollout")
-    if any((args.llm_jev, args.jev_v2_policy, native_fallbacks)) and not args.write_ledger:
-        _argument_parser().error("resolver flags require --write-ledger for durable source idempotency")
+    if args.shadow_judgment and (
+        args.mode != "shadow" or not args.recover_once or args.write_ledger
+        or args.allow_external_writes or args.enable_todo_events or not resolver_flags
+    ):
+        _argument_parser().error(
+            "--shadow-judgment requires resolver flags in read-only shadow recover-once mode"
+        )
+    if args.mode == "shadow" and resolver_flags and not args.shadow_judgment:
+        _argument_parser().error("shadow resolver flags require --shadow-judgment")
+    if args.mode != "shadow" and resolver_flags and not args.write_ledger:
+        _argument_parser().error("non-shadow resolver flags require --write-ledger")
+    if args.shadow_replay_outside_window_once:
+        valid_not_before = bool(
+            args.not_before
+            and re.fullmatch(
+                r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?\+08:00",
+                args.not_before,
+            )
+        )
+        if not (
+            args.recover_once and args.mode == "shadow" and valid_not_before
+            and not args.write_ledger and not args.allow_external_writes
+            and not args.enable_todo_events
+        ):
+            _argument_parser().error(
+                "--shadow-replay-outside-window-once requires shadow recover-once, +08:00 not-before, and no writes"
+            )
     if args.force_recovery and not args.recover_once:
         _argument_parser().error("--force-recovery requires --recover-once")
     if args.transport_smoke and (args.duration_seconds is None or not 1 <= args.duration_seconds <= 1800):
@@ -2451,6 +2619,16 @@ def main(argv: list[str] | None = None) -> int:
         _argument_parser().error("transport smoke is read-only and cannot enable writes")
     if args.recover_once and args.transport_smoke:
         _argument_parser().error("--recover-once and --transport-smoke are mutually exclusive")
+
+    if args.shadow_replay_outside_window_once:
+        safe_log({
+            "status": "shadow_replay_gates_validated",
+            "shadow_read_only": True,
+            "ledger_disabled": True,
+            "external_writes_disabled": True,
+            "todo_events_disabled": True,
+            "judgment_enabled": bool(args.shadow_judgment),
+        })
 
     # Runtime adapters are imported only in the explicitly invoked operational CLI.
     from workflows.polardb_work_adapter.query import WorkQueryAdapter

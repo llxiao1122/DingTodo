@@ -33,7 +33,7 @@ def _synthetic_junk_handover():
     }]
 
 
-def _policy_answer(request, scope=0.99, follow=0.99):
+def _policy_answer(request, scope=0.99, follow=0.99, thread_relation="new_follow_up"):
     answers={"applies_to_workgroup":{"type":"noul","noul":scope},
              "needs_follow_up":{"type":"noul","noul":follow},
              "prospective_action":{"type":"noul","noul":0.99}}
@@ -45,6 +45,8 @@ def _policy_answer(request, scope=0.99, follow=0.99):
                 candidate_key=key.removeprefix("date_role_")
                 next(row for row in state["date_role_candidates"] if row["key"] == candidate_key)
                 choice="unknown"
+            elif key == "thread_relation":
+                choice=thread_relation
             else:
                 choice="none" if "none" in options else next(iter(options))
             answers[key]={"type":"choice","choice":choice,
@@ -53,6 +55,111 @@ def _policy_answer(request, scope=0.99, follow=0.99):
 
 
 class JevV2EventProcessorTests(unittest.TestCase):
+    def test_jev_receives_bounded_sanitized_same_thread_context_without_message_ids(self):
+        seen = []
+        resolver = JevV2Resolver(
+            new_policy=True,
+            transport=lambda request, timeout: seen.append(request) or _policy_answer(request),
+        )
+        message = _event("补充完成后反馈结果。")
+        message.update({
+            "thread_id": "synthetic-thread",
+            "thread_context_status": "complete",
+            "thread_context_messages": [{
+                "conversation_id": "c1", "group": "物资调配室",
+                "message_id": "synthetic-prior-message", "thread_id": "synthetic-thread",
+                "create_time": "2026-09-21 09:00:00",
+                "text": "请于10月20日前完成危险废物清单核对整改。",
+            }],
+        })
+
+        result = resolver.resolve(message, {"decision": "REVIEW"})
+
+        self.assertEqual(result["thread_relation_choice"], "new_follow_up")
+        self.assertEqual(len(seen), 1)
+        state = json.loads(seen[0]["state"])
+        self.assertEqual(state["thread_context"][0]["relative"], "before")
+        self.assertIn("危险废物清单", state["thread_context"][0]["text"])
+        followup_instructions = seen[0]["questions"]["needs_follow_up"]["instructions"]
+        self.assertIn("preparation", followup_instructions)
+        self.assertIn("post-meeting delivery", followup_instructions)
+        self.assertNotIn("synthetic-prior-message", json.dumps(seen[0], ensure_ascii=False))
+        self.assertNotIn("synthetic-thread", json.dumps(seen[0], ensure_ascii=False))
+
+    def test_partial_thread_context_fails_closed_before_provider_call(self):
+        calls = []
+        resolver = JevV2Resolver(
+            new_policy=True,
+            transport=lambda request, timeout: calls.append(request) or _policy_answer(request),
+        )
+        message = _event("请把截止时间改到10月23日前反馈。")
+        message.update({"thread_id": "synthetic-thread", "thread_context_status": "partial"})
+
+        with self.assertRaisesRegex(Exception, "jev_v2_context_incomplete"):
+            resolver.resolve(message, {"decision": "REVIEW"})
+
+        self.assertEqual(calls, [])
+
+    def test_thread_deadline_change_is_review_not_silent_create_or_ignore(self):
+        cfg, self_user = _runtime()
+        resolver = JevV2Resolver(
+            new_policy=True,
+            transport=lambda request, timeout: _policy_answer(
+                request, thread_relation="deadline_change",
+            ),
+        )
+        message = _event("请把截止时间改到10月23日前反馈。")
+        message.update({
+            "message_id": "deadline-change-source",
+            "thread_id": "synthetic-thread",
+            "thread_context_status": "complete",
+            "thread_context_messages": [{
+                "conversation_id": "c1", "group": "物资调配室",
+                "message_id": "synthetic-prior-message", "thread_id": "synthetic-thread",
+                "create_time": "2026-09-21 09:00:00",
+                "text": "请于10月20日前完成危险废物清单核对整改。",
+            }],
+        })
+        processor = EventProcessor(
+            cfg, self_user, mode="shadow", llm_resolver=resolver,
+            existing_actions=[], business_candidate_query_complete=True,
+        )
+
+        result = processor.process_batch([message])[0]
+
+        self.assertEqual(result["decision"], "REVIEW")
+        self.assertEqual(result["reason"], "jev_v2_thread_item_update_requires_review")
+
+    def test_thread_completion_or_cancellation_is_review_not_new_work(self):
+        cfg, self_user = _runtime()
+        resolver = JevV2Resolver(
+            new_policy=True,
+            transport=lambda request, timeout: _policy_answer(
+                request, thread_relation="complete_or_cancel",
+            ),
+        )
+        message = _event("该项已完成。")
+        message.update({
+            "message_id": "completion-source",
+            "thread_id": "synthetic-thread",
+            "thread_context_status": "complete",
+            "thread_context_messages": [{
+                "conversation_id": "c1", "group": "物资调配室",
+                "message_id": "synthetic-prior-message", "thread_id": "synthetic-thread",
+                "create_time": "2026-09-21 09:00:00",
+                "text": "请于10月20日前完成危险废物清单核对整改。",
+            }],
+        })
+        processor = EventProcessor(
+            cfg, self_user, mode="shadow", llm_resolver=resolver,
+            existing_actions=[], business_candidate_query_complete=True,
+        )
+
+        result = processor.process_batch([message])[0]
+
+        self.assertEqual(result["decision"], "REVIEW")
+        self.assertEqual(result["reason"], "jev_v2_thread_item_update_requires_review")
+
     def test_direct_mentioned_workgroup_adjustment_is_not_rejected_by_legacy_replan_action_guard(self):
         cfg,self_user=_runtime()
         proc=EventProcessor(cfg,self_user,mode="shadow",llm_resolver=JevV2Resolver(new_policy=True,transport=lambda req,to:_policy_answer(req,scope=.8,follow=.88)),existing_actions=[],business_candidate_query_complete=True)
@@ -227,7 +334,7 @@ class JevV2EventProcessorTests(unittest.TestCase):
         proc = EventProcessor(cfg, self_user, mode="shadow", llm_resolver=JevV2Resolver(transport=transport, new_policy=True),
                               existing_actions=[], business_candidate_query_complete=True)
         plan = proc.process_batch([_event("通知：终止汛期防汛值班安排，请知悉。")])[0]
-        self.assertEqual(proc.stats["llm_calls"], 1)
+        self.assertNotIn("llm_calls", proc.stats)
         self.assertEqual(plan["decision"], "CREATE")
         self.assertEqual(plan["route_owner"], "李林骁")
         self.assertNotIn("owner", seen["request"]["questions"])
@@ -320,7 +427,7 @@ class JevV2EventProcessorTests(unittest.TestCase):
         plans = processor.process_batch([{"conversation_id":"c1","message_id":"m1","group":"物资调配室",
             "sender":"王萌","sender_id":"OTHER","create_time":"2026-09-21 10:00:00",
             "text":"请于2026-09-30前完成库存核对方案整理。"}])
-        self.assertEqual(processor.stats["llm_calls"], 1)
+        self.assertNotIn("llm_calls", processor.stats)
         self.assertEqual(plans[0]["decision"], "CREATE")
 
     def test_explicit_self_assignment_is_not_blocked_by_assignment_target(self):

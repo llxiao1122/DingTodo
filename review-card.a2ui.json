@@ -15,11 +15,11 @@
         "review": {
           "items": [
             {
-              "summary": "[redacted example summary]",
+              "summary": "来源消息摘要由 DingTodo 注入",
               "sourceGroup": "来源群",
-              "sourceSender": "[example sender]",
+              "sourceSender": "发送人",
               "sourceTime": "来源消息时间",
-              "sourceMessageId": "[example message id]",
+              "sourceMessageId": "来源消息标识",
               "actionIds": {
                 "create": "review:create:1",
                 "ignore": "review:ignore:1",
@@ -67,7 +67,7 @@
         {
           "id": "instructions",
           "component": "Text",
-          "text": "[redacted example summary]"
+          "text": "逐条选择创建、忽略或请求澄清。选择会作为复核答复提交。"
         },
         {
           "id": "review-items",

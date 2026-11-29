@@ -78,6 +78,23 @@ def test_running_oneshot_refuses_switch_and_restores_timers():
     assert all(platform.states[timer] for timer in TIMERS)
 
 
+def test_lock_failure_refuses_before_stopping_any_timer():
+    platform = Platform()
+
+    @contextmanager
+    def unavailable_lock():
+        raise RuntimeError('resident_work_lock_busy')
+        yield
+
+    with pytest.raises(RuntimeError, match='resident_work_lock_busy'):
+        switch(platform=platform, changes={'override': 'new'}, verify_bundle=lambda: None,
+               lock=unavailable_lock())
+
+    assert platform.files['override'] == 'old'
+    assert all(platform.states[timer] for timer in TIMERS)
+    assert not [operation for operation in platform.operations if operation[0] == 'stop']
+
+
 def test_switch_can_leave_unrelated_timer_running():
     platform = Platform()
     switch(platform=platform, changes={'override': 'new'}, verify_bundle=lambda: None,

@@ -157,8 +157,63 @@ def candidate_matches_business(
         raise BusinessCandidateError("business_candidate_source_context_unverified")
     expected_group = normalize_business_text(event.get("group"))
     expected_text = normalize_business_text(event.get("text") or event.get("content"))
-    return any(
+    if any(
         normalize_business_text(context["group"]) == expected_group
         and normalize_business_text(context["text"]) == expected_text
         for context in parsed_contexts
+    ):
+        return True
+
+    semantic = plan.get("semantic_evidence")
+    relation = semantic.get("thread_relation") if isinstance(semantic, dict) else None
+    if (
+        not isinstance(relation, dict)
+        or relation.get("choice") != "supplement_existing"
+        or relation.get("validated") is not True
+        or event.get("thread_context_status") == "partial"
+        or event.get("context_status") == "partial"
+    ):
+        return False
+
+    conversation_id = str(event.get("conversation_id") or "").strip()
+    thread_id = str(event.get("thread_id") or "").strip()
+    explicit_refs = {
+        str(event[key]).strip()
+        for key in ("reply_to_message_id", "quoted_message_id", "related_message_id")
+        if event.get(key) not in (None, "")
+    }
+    related_rows = event.get("related_contexts")
+    related_rows = related_rows if isinstance(related_rows, list) else []
+    thread_rows = event.get("thread_context_messages")
+    thread_rows = thread_rows if isinstance(thread_rows, list) else []
+    contexts = [(row, False) for row in related_rows] + [(row, True) for row in thread_rows]
+    verified_contexts = []
+    for row, is_thread_context in contexts:
+        if not isinstance(row, dict):
+            continue
+        context_id = str(row.get("message_id") or "").strip()
+        context_conversation = str(row.get("conversation_id") or "").strip()
+        context_group = normalize_business_text(row.get("group"))
+        context_text = normalize_business_text(row.get("text"))
+        linked_by_thread = bool(
+            is_thread_context
+            and thread_id
+            and str(row.get("thread_id") or "").strip() == thread_id
+        )
+        linked_explicitly = not is_thread_context and context_id in explicit_refs
+        if (
+            context_id
+            and context_conversation == conversation_id
+            and context_group == expected_group
+            and context_text
+            and (linked_by_thread or linked_explicitly)
+        ):
+            verified_contexts.append((context_id, context_group, context_text))
+
+    return any(
+        context["message_id"] == context_id
+        and normalize_business_text(context["group"]) == group
+        and normalize_business_text(context["text"]) == text
+        for context in parsed_contexts
+        for context_id, group, text in verified_contexts
     )

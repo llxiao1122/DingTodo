@@ -1,4 +1,5 @@
 from unittest.mock import patch
+import shlex
 
 import pytest
 
@@ -9,8 +10,15 @@ def test_scheduler_option_only_changes_review_service(tmp_path):
     for unit in UNITS:
         directory = tmp_path / (unit + '.service.d')
         directory.mkdir()
+        worker_flags = '--profile p'
+        if unit == 'hermes-dingtalk-history-resident':
+            worker_flags += (
+                ' --jev-v2-policy --semantic-fallback --title-fields '
+                '--date-role-fallback --supervised-rollout'
+            )
         (directory / '50-self-assignment.conf').write_text(
-            '[Service]\nWorkingDirectory=/old\nExecStart=\nExecStart=/usr/bin/python3 /old/worker.py --profile p\n')
+            '[Service]\nWorkingDirectory=/old\nExecStart=\n'
+            f'ExecStart=/usr/bin/python3 /old/worker.py {worker_flags}\n')
     with patch('deploy.release_command.verify_bundle'):
         changes = plan(tmp_path / 'bundle', {}, cifra_app_id='12345678-1234-1234-1234-123456789abc',
                        scheduler_owner_open_id='owner_123', systemd_root=tmp_path)
@@ -19,6 +27,76 @@ def test_scheduler_option_only_changes_review_service(tmp_path):
             assert 'worker.py --profile p --scheduler-owner-open-id owner_123' in content
         else:
             assert '--scheduler-owner-open-id' not in content
+        if 'hermes-dingtalk-history-resident' in path:
+            assert '--jev-v2-policy' in content
+            assert '--semantic-fallback' in content
+            assert '--supervised-rollout' in content
+            assert '--disable-event-history-replay' in content
+            assert '--title-fields' not in content
+            assert '--date-role-fallback' not in content
+
+
+@pytest.mark.parametrize('already_disabled', (False, True))
+def test_real_resident_baseline_plan_disables_event_replay_once_and_keeps_policy_flags(
+    tmp_path, already_disabled
+):
+    old_code = '/root/.hermes/releases/previous/code'
+    resident_flags = (
+        '--state-dir %h/.local/state/dws-history-listener --interval-seconds 900 '
+        '--mode production --write-ledger --allow-external-writes '
+        '--jev-v2-policy --semantic-fallback --supervised-rollout'
+    )
+    if already_disabled:
+        resident_flags += ' --disable-event-history-replay'
+
+    baselines = {
+        'hermes-dingtalk-history-resident': (
+            f'/usr/bin/python3 {old_code}/polling_resident.py {resident_flags}'
+        ),
+        'hermes-dingtalk-daily-recovery': (
+            f'/usr/bin/python3 {old_code}/listener_engine.py --recover-once --mode production'
+        ),
+        'cifra-review-inbox': (
+            f'/usr/bin/python3 {old_code}/review_inbox_worker.py --profile cifra'
+        ),
+    }
+    for unit, command in baselines.items():
+        directory = tmp_path / (unit + '.service.d')
+        directory.mkdir()
+        (directory / '50-self-assignment.conf').write_text(
+            f'[Service]\nWorkingDirectory={old_code}\nExecStart=\nExecStart={command}\n'
+        )
+
+    with patch('deploy.release_command.verify_bundle'):
+        changes = plan(
+            tmp_path / 'bundle',
+            {},
+            cifra_app_id='offline-test-app',
+            systemd_root=tmp_path,
+        )
+
+    resident = next(value for path, value in changes.items()
+                    if 'hermes-dingtalk-history-resident.service.d' in path)
+    recovery = next(value for path, value in changes.items()
+                    if 'hermes-dingtalk-daily-recovery.service.d' in path)
+    inbox = next(value for path, value in changes.items()
+                 if 'cifra-review-inbox.service.d' in path)
+    resident_exec = next(line.removeprefix('ExecStart=') for line in resident.splitlines()
+                         if line.startswith('ExecStart=') and line != 'ExecStart=')
+    resident_argv = shlex.split(resident_exec)
+    assert resident_argv.count('--disable-event-history-replay') == 1
+
+    from polling_resident import build_argument_parser
+
+    args = build_argument_parser().parse_args(resident_argv[2:])
+    assert args.disable_event_history_replay is True
+    assert args.jev_v2_policy is True
+    assert args.semantic_fallback is True
+    assert args.supervised_rollout is True
+    assert '--disable-event-history-replay' not in recovery
+    assert '--disable-event-history-replay' not in inbox
+    for content in (resident, recovery, inbox):
+        assert 'Environment="DINGTODO_ASSIGN_SELF_ONLY=1"' in content
 
 
 def test_scheduler_option_rejects_service_argument_injection(tmp_path):

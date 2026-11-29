@@ -1,0 +1,13 @@
+# Uninstalled example: start explicitly after reviewing the release path.
+[Unit]
+Description=Daily 09:30 Asia/Shanghai DWS history shadow window
+
+[Timer]
+OnCalendar=*-*-* 09:30:00 Asia/Shanghai
+AccuracySec=1s
+RandomizedDelaySec=0
+Persistent=no
+Unit=dws-history-shadow-listener.service
+
+[Install]
+WantedBy=timers.target

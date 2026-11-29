@@ -41,9 +41,52 @@ class _CapturingAgent:
         return {"completed": True, "final_response": json.dumps(response, ensure_ascii=False)}
 
 
+class _RecordingWriter:
+    is_durable_work_writer = True
+
+    def __init__(self):
+        self.requests = []
+
+    def contract_info(self):
+        return {
+            "contract_version": "polardb-work-writer/0.2.0",
+            "schema_supported": True,
+            "operations": [
+                "claim_child_action", "save_assignment_audit", "link_external_task",
+                "save_action_result",
+            ],
+        }
+
+    def execute(self, request):
+        self.requests.append(dict(request))
+        if request.get("operation") == "claim_action":
+            return {
+                "ok": True,
+                "committed": True,
+                "action_id": "SYNTHETIC-REVIEW-ACTION",
+                "created": True,
+                "row": {"status": request.get("status")},
+            }
+        return {"ok": True, "committed": True}
+
+
+class _NoCreateDws:
+    def __init__(self):
+        self.create_calls = 0
+        self.search_calls = 0
+
+    def search_todos(self, _query):
+        self.search_calls += 1
+        return []
+
+    def create_todo(self, *_args, **_kwargs):
+        self.create_calls += 1
+        return "SYNTHETIC-EXTERNAL-TASK"
+
+
 def _semantic_response(request, mode="valid"):
-    title = request["title_candidates"][0]["text"]
-    evidence = title[: min(12, len(title))]
+    source = request["text"]
+    evidence = source[: min(12, len(source))]
     response = {
         "applicability": "applicable",
         "followup": "required",
@@ -54,6 +97,11 @@ def _semantic_response(request, mode="valid"):
     }
     if mode == "invalid_quote":
         response["evidence_spans"] = ["not present in sanitized source"]
+    elif mode == "title_only_quote":
+        title = request["title_candidates"][0]["text"]
+        response["evidence_spans"] = [title[: min(12, len(title))]]
+    elif mode == "whitespace_quote":
+        response["evidence_spans"] = ["   "]
     elif mode == "extra_field":
         response["owner"] = "hidden owner"
     elif mode == "invalid_candidate_key":
@@ -110,7 +158,7 @@ def test_semantic_payload_redacts_source_title_and_business_text_and_omits_hidde
     encoded = agent.calls[0][0]
     assert _has_unredacted_jev_content(encoded) is False
     payload = json.loads(encoded)
-    assert result["evidence_spans"] == [payload["title_candidates"][0]["text"][:12]]
+    assert result["evidence_spans"] == [payload["text"][:12]]
     assert set(payload) == {"text", "title_candidates", "date_candidates", "same_work_candidates", "policy_context"}
     assert payload["title_candidates"] == [{
         "key": "title_0",
@@ -245,7 +293,7 @@ def _typed_jev_transport(calls):
     return transport
 
 
-def _pipeline(mode="valid", *, corrupt_after_validation=False):
+def _pipeline(mode="valid", *, corrupt_after_validation=False, production=False):
     config, self_user = _runtime()
     jev_requests = []
     semantic_agent = _CapturingAgent(lambda request: _semantic_response(request, mode))
@@ -255,13 +303,19 @@ def _pipeline(mode="valid", *, corrupt_after_validation=False):
         "evidence_spans": ["及时核对库存"],
     })
     title = TitleFieldResolver(agent_factory=lambda **_kwargs: title_agent)
+    writer = _RecordingWriter() if production else None
+    dws = _NoCreateDws() if production else None
     processor = EventProcessor(
         config,
         self_user,
-        mode="shadow",
+        mode="production" if production else "shadow",
+        write_ledger=production,
+        allow_external_writes=production,
+        dws=dws,
+        writer=writer,
         llm_resolver=JevV2Resolver(new_policy=True, transport=_typed_jev_transport(jev_requests)),
         semantic_fallback=semantic,
-        title_resolver=title,
+        title_resolver=None if production else title,
         existing_actions=[{
             "business_key": "previous-stock-check",
             "external_task_id": "external-previous-stock-check",
@@ -272,6 +326,7 @@ def _pipeline(mode="valid", *, corrupt_after_validation=False):
             "route_owner": "李林骁",
         }],
         business_candidate_query_complete=True,
+        supervised_rollout=production,
     )
     if corrupt_after_validation:
         original_resolve = semantic.resolve_context
@@ -321,7 +376,7 @@ def test_real_processor_and_typed_jev_reach_validated_business_different_stage_w
     assert processor.stats["semantic_fallback_succeeded"] == 1
     assert processor.stats["semantic_fallback_failed"] == 0
     assert plan["fallback_semantic_evidence"]["same_work"] == {"business_0": "different"}
-    assert plan["fallback_semantic_evidence"]["evidence_spans"] == [semantic_payload["title_candidates"][0]["text"][:12]]
+    assert plan["fallback_semantic_evidence"]["evidence_spans"] == [semantic_payload["text"][:12]]
     assert plan["decision"] == "CREATE"
     assert plan["reason"] == "jev_v2_new_work_shadow_only"
     if title_agent.calls:
@@ -333,6 +388,8 @@ def test_real_processor_and_typed_jev_reach_validated_business_different_stage_w
     ("mode", "expected_error", "expected_stage"),
     [
         ("invalid_quote", "semantic_fallback_evidence_invalid", "validation"),
+        ("title_only_quote", "semantic_fallback_evidence_invalid", "validation"),
+        ("whitespace_quote", "semantic_fallback_evidence_invalid", "validation"),
         ("extra_field", "semantic_fallback_schema_invalid", "schema"),
         ("invalid_candidate_key", "semantic_fallback_match_invalid", "validation"),
     ],
@@ -348,6 +405,22 @@ def test_invalid_semantic_output_stays_review_with_failure_counters(
     assert processor.stats["semantic_fallback_succeeded"] == 0
     assert processor.stats["semantic_fallback_failed"] == 1
     assert plan["semantic_fallback_error"] == {"code": expected_error, "stage": expected_stage}
+
+
+def test_invalid_fallback_stays_review_without_claiming_create_or_calling_dws_create():
+    plan, processor, _semantic_agent, _title_agent, _jev_requests = _pipeline(
+        "title_only_quote", production=True,
+    )
+
+    assert plan["decision"] == "REVIEW"
+    claim_statuses = [
+        request["status"] for request in processor.writer.requests
+        if request.get("operation") == "claim_action"
+    ]
+    assert claim_statuses == ["REVIEW"]
+    assert processor.dws.create_calls == 0
+    assert processor.dws.search_calls == 0
+    assert processor.stats["external_todos_created"] == 0
 
 
 def test_processor_revalidates_shared_contract_after_resolver_return():

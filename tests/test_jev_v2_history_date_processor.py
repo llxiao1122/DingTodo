@@ -228,7 +228,7 @@ def test_unknown_past_disposal_interval_is_judged_historical_and_creates_undated
     assert plan["semantic_evidence"]["date_role_judgments"][0]["resolved_role"] == "historical"
     assert plan["semantic_evidence"]["date_role_judgments"][0]["role_origin"] == "jev_v2"
     assert source in plan["detail"]
-    assert processor.stats["llm_calls"] == 1
+    assert "llm_calls" not in processor.stats
     assert processor.stats["title_field_calls"] == 1
     assert processor.stats["title_field_succeeded"] == 1
 
