@@ -1,5 +1,6 @@
 """Verify the persisted private decision against current SQL before attempting a claim."""
-import hashlib
+from pi_task_identity import source_sha256
+from pi_create_state import already_started, verified_external
 from sql_decision import _same_version
 
 
@@ -13,8 +14,8 @@ def authorize_create(conn, update_id, expected):
             raise ValueError('decision_mismatch')
         if not action or any(action.get(k) != expected.get(k) for k in ('id', 'conversation_id', 'message_id')):
             raise ValueError('action_changed')
-        if action['status'] in ('CLAIMED', 'EXTERNAL_CREATED'):
-            verified = action['status'] == 'EXTERNAL_CREATED' and action['external_task_id'] and not action['last_error']
+        if already_started(action):
+            verified = verified_external(action)
             return {'status': action['status'], 'task_id': action['external_task_id'] if verified else None,
                     'reconciliation_required': not bool(verified)}
         if (action['status'] != 'REVIEW' or action['business_key'] != expected['business_key'] or not _same_version(action['updated_at'], expected['updated_at'])
@@ -22,6 +23,6 @@ def authorize_create(conn, update_id, expected):
             raise ValueError('action_changed')
         cur.execute('SELECT text FROM message_inbox WHERE conversation_id=%s AND message_id=%s', (action['conversation_id'], action['message_id']))
         source = cur.fetchone()
-        if not source or not isinstance(source.get('text'), str) or hashlib.sha256(source['text'].encode()).hexdigest() != decision['source_sha256']:
+        if not source or not isinstance(source.get('text'), str) or source_sha256(source['text']) != decision['source_sha256']:
             raise ValueError('source_changed')
         return {'status': 'authorized', 'action': action}

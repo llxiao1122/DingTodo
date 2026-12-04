@@ -1,11 +1,12 @@
 """Execute a source-bound create through DingTodo's existing claim and readback path."""
-import hashlib
+from pi_task_identity import source_sha256
 from datetime import datetime
 from zoneinfo import ZoneInfo
 from authorize_create import authorize_create
 from prepare_create import prepare_create
 from extract_create import extract
 from pi_execution_candidate import apply_saved_verdict
+from pi_scan_judge import attachment_only
 
 
 def execute_create(processor, adapter, connection_factory, update_id, expected, extractor=extract):
@@ -27,16 +28,20 @@ def execute_create(processor, adapter, connection_factory, update_id, expected, 
     source = response['rows'][0]
     if (source.get('conversation_id') != expected['conversation_id'] or source.get('message_id') != expected['message_id']
             or not isinstance(source.get('text'), str)
-            or hashlib.sha256(source['text'].encode()).hexdigest() != expected['source_sha256']):
+            or source_sha256(source['text']) != expected['source_sha256']):
         raise ValueError('source_changed')
     event = {'conversation_id': source['conversation_id'], 'message_id': source['message_id'],
              'text': source['text'], 'create_time': source['message_time'], 'sender': source['sender_name'],
-             'sender_id': source.get('sender_id'), 'group_name': source['group_name'], 'context_status': 'complete'}
+             'sender_id': source.get('sender_id'), 'group': source['group_name'], 'context_status': 'complete'}
+    if attachment_only(event):
+        raise ValueError('attachment_requires_context')
     evidence = extractor(event)
-    plan = prepare_create(event, evidence, processor.self_user, datetime.now(ZoneInfo('Asia/Shanghai')))
+    config = getattr(processor, 'runtime_config', {})
+    clock = config.get('pi_clock', lambda: datetime.now(ZoneInfo('Asia/Shanghai')))
+    plan = prepare_create(event, evidence, processor.self_user, clock(), config)
     result = apply_saved_verdict(processor, event, {'decision': 'CREATE', 'evidence': evidence, 'link_ref': None},
                                  title=plan['title'], due_iso=plan['due_iso'], business_key=plan['business_key'],
-                                 owner_verified=True, prior_review=authorization['action'])
+                                 owner_verified=True, prior_review=authorization['action'], telegram_update_id=update_id)
     if result.get('status') == 'EXTERNAL_CREATED' and result.get('task_id') and not result.get('reconciliation_required'):
         mark_create_applied(connection_factory, update_id, expected['id'], result['task_id'])
     return result

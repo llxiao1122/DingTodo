@@ -1,0 +1,10 @@
+[Unit]
+Description=Periodic DingTodo backup verification monitor
+
+[Timer]
+OnBootSec=5min
+OnUnitActiveSec=30min
+Unit=dingtodo-backup-health.service
+
+[Install]
+WantedBy=timers.target

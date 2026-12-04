@@ -3,7 +3,7 @@
 The caller must authenticate the Telegram update and bind it to a delivered handoff.
 This module deliberately performs no task creation or status transition.
 """
-import hashlib
+from pi_task_identity import source_sha256
 from datetime import datetime
 
 
@@ -41,7 +41,7 @@ def record_decision(conn, evidence, expected):
             source = cur.fetchone()
             if not source or not isinstance(source.get('text'), str):
                 raise ValueError('source_missing')
-            digest = hashlib.sha256(source['text'].encode()).hexdigest()
+            digest = source_sha256(source['text'])
             if digest != expected['source_sha256']:
                 raise ValueError('source_changed')
             cur.execute("SELECT decision FROM message_action_telegram_decision WHERE action_id=%s AND decision IN ('create','ignore') LIMIT 1", (evidence['action_id'],))

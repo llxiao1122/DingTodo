@@ -1,0 +1,10 @@
+[Unit]
+Description=Daily isolated DingTodo backup restore check
+
+[Timer]
+OnCalendar=*-*-* 04:00:00 Asia/Shanghai
+Persistent=true
+Unit=dingtodo-backup-restore-drill.service
+
+[Install]
+WantedBy=timers.target

@@ -23,7 +23,11 @@ def parse_update(update, allowed_user):
     text = message.get('text')
     match = PATTERN.fullmatch(text) if isinstance(text, str) else None
     if match:
-        action_id, decision, detail = int(match.group(1)), DECISIONS[match.group(2)], match.group(3) or ''
+        action_id = int(match.group(1))
+        if match.group(3):
+            decision, detail = 'unclassified', text.strip()
+        else:
+            decision, detail = DECISIONS[match.group(2)], ''
     elif isinstance(text, str) and text.strip() in DECISIONS:
         action_id, decision, detail = None, DECISIONS[text.strip()], text.strip()
     elif isinstance(text, str) and 0 < len(text.strip()) <= 500:

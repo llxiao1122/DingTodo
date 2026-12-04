@@ -1,0 +1,19 @@
+[Unit]
+Description=Isolated encrypted DingTodo backup restore drill
+Requires=docker.service
+After=docker.service
+OnFailure=dingtodo-backup-health.service
+
+[Service]
+Type=oneshot
+UMask=0077
+LoadCredential=recovery-key:/etc/dingtodo/backup-recovery-key
+ExecStart=/usr/bin/python3 -B @RELEASE@/backup/restore_drill.py
+ExecStopPost=/usr/bin/python3 -B @RELEASE@/backup/restore_cleanup.py
+TimeoutStartSec=6min
+TimeoutStopSec=45s
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/dingtodo/backup /dev/shm

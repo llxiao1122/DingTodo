@@ -2,11 +2,17 @@
 import json
 import os
 from execute_create import execute_create
+from reconcile_created import reconcile_from_dws
+from processing_progress import cached, install, mark_failed, mark_verified, notification_terminal
+
+
+def _saved_verdict_only(_event):
+    raise RuntimeError('saved_verdict_only')
 
 
 def build_processor(adapter):
     from dws_adapter import DwsClient
-    from event_worker import EventProcessor, configure_writer_environment
+    from event_scan_runtime import EventProcessor, configure_writer_environment
     from polardb_work_writer.writer import WorkWriter
     configure_writer_environment()
     dws = DwsClient(confirmed_official_writes=True)
@@ -22,24 +28,71 @@ def build_processor(adapter):
     if not all(identity.values()):
         raise ValueError('receipt_identity_missing')
     processor = EventProcessor({**config, 'pi_receipt_identity': identity}, owner, mode='production',
-                               write_ledger=True, allow_external_writes=True, dws=dws, writer=WorkWriter())
+                               write_ledger=True, allow_external_writes=True, dws=dws, writer=WorkWriter(),
+                               pi_judge=_saved_verdict_only)
     if not processor.writer_extension_supported:
         raise ValueError('writer_contract_unavailable')
     return processor
 
 
+PAUSABLE_ERRORS = frozenset((
+    'deadline_expired', 'deadline_action_unbound', 'attachment_requires_context',
+    'deadline_time_not_explicit', 'deadline_role_unclear', 'possible_deadline_not_bound',
+    'deadline_expired_or_ambiguous', 'source_changed', 'action_changed',
+))
+
+
+def pause_with_notification(db, action_id, update_id, reason):
+    db.execute('BEGIN IMMEDIATE')
+    try:
+        db.execute('INSERT OR IGNORE INTO create_pause(action_id,reason) VALUES(?,?)', (action_id, reason))
+        db.execute("INSERT OR IGNORE INTO outcome_notification(action_id,update_id,outcome,state) VALUES(?,?,?,'pending')",
+                   (action_id, update_id, reason))
+        db.commit()
+    except BaseException:
+        db.rollback()
+        raise
+
+
 def apply_recorded_creates(db, adapter, connection_factory, processor_factory=build_processor):
-    rows = db.execute("SELECT action_id,snapshot,decision_update_id FROM handoff WHERE decision='create' AND action_id NOT IN (SELECT action_id FROM test_only_handoff) ORDER BY action_id").fetchall()
+    rows = db.execute("SELECT action_id,snapshot,decision_update_id FROM handoff WHERE decision='create' AND action_id NOT IN (SELECT action_id FROM test_only_handoff) AND action_id NOT IN (SELECT action_id FROM create_pause) ORDER BY action_id").fetchall()
     outcomes, errors = [], []
     if not rows:
         return {'outcomes': outcomes, 'errors': errors}
-    processor = processor_factory(adapter)
+    processor = None
+    skipped = 0
+    install(db)
     for row in rows:
-        snapshot = json.loads(row['snapshot'])
-        expected = dict(snapshot['action'], source_sha256=snapshot['source_sha256'])
         try:
+            prior = cached(db, 'create', row)
+            if prior is not None and notification_terminal(db, 'create', row):
+                if prior.get('status') != 'EXTERNAL_CREATED' or not prior.get('task_id') or prior.get('reconciliation_required'):
+                    raise ValueError('invalid_create_progress')
+                skipped += 1
+                continue
+            snapshot = json.loads(row['snapshot'])
+            expected = dict(snapshot['action'], source_sha256=snapshot['source_sha256'])
+            if processor is None:
+                processor = processor_factory(adapter)
             result = execute_create(processor, adapter, connection_factory, row['decision_update_id'], expected)
+            if result.get('status') == 'EXTERNAL_CREATED' and result.get('reconciliation_required'):
+                identity = processor.runtime_config['pi_receipt_identity']
+                task_id = reconcile_from_dws(connection_factory, processor.dws, action_id=row['action_id'],
+                                             update_id=row['decision_update_id'], owner_id=identity['task_owner_id'],
+                                             info_id=identity['executor_info_id'])
+                if task_id:
+                    result = {'status': 'EXTERNAL_CREATED', 'task_id': task_id, 'reconciled': True}
+            if result.get('status') == 'EXTERNAL_CREATED' and result.get('task_id') and not result.get('reconciliation_required'):
+                mark_verified(db, 'create', row, {'status': 'EXTERNAL_CREATED', 'task_id': str(result['task_id'])})
+            else:
+                mark_failed(db, 'create', row)
             outcomes.append({'action_id': row['action_id'], 'result': result})
         except Exception as error:
+            mark_failed(db, 'create', row)
+            if str(error) in PAUSABLE_ERRORS:
+                pause_with_notification(db, row['action_id'], row['decision_update_id'], str(error))
             errors.append({'action_id': row['action_id'], 'error_type': type(error).__name__, 'error': str(error)[:150]})
-    return {'outcomes': outcomes, 'errors': errors}
+    result = {'outcomes': outcomes, 'errors': errors}
+    if skipped:
+        result['skipped_verified'] = skipped
+    return result

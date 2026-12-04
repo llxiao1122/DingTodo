@@ -16,8 +16,8 @@ SCRIPT_DIRECTORY = Path(__file__).resolve().parent
 if str(SCRIPT_DIRECTORY) not in sys.path:
     sys.path.insert(0, str(SCRIPT_DIRECTORY))
 
-import event_worker
-from event_worker import _parse_not_before_argument, summary_result, validate_history_options
+import event_scan_runtime
+from event_scan_runtime import _parse_not_before_argument, summary_result, validate_history_options
 from listener_engine import (
     AtomicPendingState,
     ScopeError,
@@ -27,6 +27,7 @@ from listener_engine import (
     _validate_group_ids,
     load_configured_group_ids,
     safe_log,
+    validate_replay_completion,
 )
 from live_runner import (
     CHINA_TZ, EXECUTION_END, EXECUTION_START, runtime_scan_window_override_allows,
@@ -253,6 +254,8 @@ def _run_cycle(
         with WorkLock(lock_path, cancel_event=stop_event):
             if stop_event.is_set():
                 return {"status": "STOPPED"}
+            if (Path(lock_path).parent / "worker-outcome-unverified.json").exists():
+                return {"status": "BLOCKED", "reason": "worker_outcome_unverified", "messages": 0, "writes": 0}
             group_ids = _validate_group_ids(scope_loader())
             state.retain_scope(group_ids)
             state.ensure_pending(group_ids)
@@ -273,13 +276,13 @@ def _run_cycle(
                 result = {"status": "UNKNOWN", "reason": "poll_result_invalid"}
             outcome = summary_result(result)
             history_pending = any(history_snapshot.values()) or any(history_error_snapshot.values())
-            if (
-                outcome.get("status") == "COMPLETED"
-                and history_pending
-                and outcome.get("history_replay_complete") is not True
-            ):
-                outcome["status"] = "REVIEW"
-                outcome["reason"] = "history_replay_unverified"
+            validated_status, validated_reason = validate_replay_completion(
+                outcome.get("status"), outcome.get("reason"), history_pending,
+                outcome.get("history_replay_complete"),
+            )
+            if validated_status != outcome.get("status"):
+                outcome["status"] = validated_status
+                outcome["reason"] = validated_reason
             if outcome.get("status") == "COMPLETED":
                 state.acknowledge(snapshot)
                 replay_ack_authorized = (
@@ -318,7 +321,7 @@ def main(argv: list[str] | None = None) -> int:
     parser = build_argument_parser()
     args = parser.parse_args(argv)
     _validate_resident_options(args, parser)
-    poller = event_worker.build_history_poller(args)
+    poller = event_scan_runtime.build_history_poller(args)
     state = AtomicPendingState(args.state_dir)
     scope_loader = lambda: load_configured_group_ids(poller.adapter)
     stop = threading.Event()

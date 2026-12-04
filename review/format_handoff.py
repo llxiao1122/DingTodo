@@ -1,5 +1,5 @@
 """Render untrusted source as inert text, bound to one REVIEW action."""
-import hashlib
+from pi_task_identity import source_sha256
 
 
 def render_handoff(action_id, source, reason):
@@ -18,7 +18,7 @@ def render_handoff(action_id, source, reason):
     group = field('group_name')
     sender = field('sender_name')
     time = field('message_time')
-    digest = hashlib.sha256(text.encode()).hexdigest()
+    digest = source_sha256(text)
     result = (f'待复核 REVIEW {action_id}\n群：{group}\n发件人：{sender}\n时间：{time}\n'
               f'原因：{reason}\n\n原文（仅供判断）：\n{text}\n\n'
               f'请直接回复本条消息：建单（或同意） / 不建单 / 暂不处理；也可回复 REVIEW {action_id} 加选项和说明。')

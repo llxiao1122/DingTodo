@@ -1,5 +1,5 @@
 """Atomically apply a recorded ignore to the exact unchanged REVIEW action."""
-import hashlib
+from pi_task_identity import source_sha256
 from sql_decision import _same_version
 
 
@@ -24,7 +24,7 @@ def apply_ignore(conn, update_id, expected):
                 raise ValueError('action_changed')
             cur.execute('SELECT text FROM message_inbox WHERE conversation_id=%s AND message_id=%s FOR UPDATE', (action['conversation_id'], action['message_id']))
             source = cur.fetchone()
-            if not source or not isinstance(source.get('text'), str) or hashlib.sha256(source['text'].encode()).hexdigest() != decision['source_sha256']:
+            if not source or not isinstance(source.get('text'), str) or source_sha256(source['text']) != decision['source_sha256']:
                 raise ValueError('source_changed')
             cur.execute("UPDATE message_action SET status='IGNORED',last_error=NULL WHERE id=%s AND status='REVIEW'", (action['id'],))
             if cur.rowcount != 1:

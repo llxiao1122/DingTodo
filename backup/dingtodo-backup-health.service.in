@@ -1,0 +1,16 @@
+[Unit]
+Description=DingTodo backup and restore verification health monitor
+After=network-online.target
+
+[Service]
+Type=oneshot
+UMask=0077
+EnvironmentFile=/etc/dingtodo/telegram-review.env
+EnvironmentFile=/etc/dingtodo/telegram-review-correction-auto-r4.env
+ExecStart=/usr/bin/python3 -B @RELEASE@/backup/health_monitor.py
+TimeoutStartSec=2min
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/dingtodo/backup

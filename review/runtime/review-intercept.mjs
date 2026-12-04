@@ -31,14 +31,40 @@ export async function intercept(update, { allowedId, python, script, env, sendMe
   return true;
 }
 
-function spawnChild(python, script, env, input) {
+export function spawnChild(python, script, env, input, timeoutMs = 90000) {
   return new Promise((resolve, reject) => {
-    const child = spawn(python, [script], { env, stdio: ['pipe', 'pipe', 'ignore'] });
+    const child = spawn(python, [script], { env, stdio: ['pipe', 'pipe', 'ignore'], detached: true });
     let output = '';
+    let timedOut = false;
+    let hardStop;
+    const killGroup = signal => {
+      try { process.kill(-child.pid, signal); }
+      catch (error) { if (error.code !== 'ESRCH') child.kill(signal); }
+    };
+    const timer = setTimeout(() => {
+      timedOut = true;
+      killGroup('SIGTERM');
+      hardStop = setTimeout(() => {
+        killGroup('SIGKILL');
+        reject(new Error('review_bridge_timeout'));
+      }, 5000);
+    }, timeoutMs);
     child.stdout.setEncoding('utf8');
-    child.stdout.on('data', chunk => { output += chunk; if (output.length > 1024) child.kill(); });
-    child.on('error', reject);
-    child.on('close', code => code === 0 ? resolve(output.trim()) : reject(new Error('review_bridge_failed')));
+    child.stdout.on('data', chunk => {
+      output += chunk;
+      if (output.length > 1024) {
+        timedOut = true;
+        killGroup('SIGKILL');
+      }
+    });
+    child.on('error', error => { clearTimeout(timer); clearTimeout(hardStop); reject(error); });
+    child.on('close', code => {
+      clearTimeout(timer);
+      clearTimeout(hardStop);
+      if (timedOut) killGroup('SIGKILL');
+      if (timedOut || code !== 0) reject(new Error('review_bridge_failed'));
+      else resolve(output.trim());
+    });
     child.stdin.on('error', () => {});
     child.stdin.end(input);
   });

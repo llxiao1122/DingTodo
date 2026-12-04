@@ -778,6 +778,13 @@ class WorkLockCancelled(RuntimeError):
     """A stop request arrived while waiting for the shared work lock."""
 
 
+def validate_replay_completion(status: Any, reason: Any, history_pending: bool, replay_complete: Any) -> tuple[Any, Any]:
+    """Do not acknowledge pending history unless completion was explicitly verified."""
+    if status == "COMPLETED" and history_pending and replay_complete is not True:
+        return "REVIEW", "history_replay_unverified"
+    return status, reason
+
+
 class CatchupCoordinator:
     """Serialize history work and acknowledge replay hints only for ledger-backed production."""
 
@@ -794,6 +801,10 @@ class CatchupCoordinator:
 
     def run_once(self, *, force: bool = False) -> dict[str, Any]:
         with WorkLock(self.lock_path):
+            worker_guard = self.state.state_dir / "worker-outcome-unverified.json"
+            if worker_guard.exists():
+                return {"status": "REVIEW", "reason": "worker_outcome_unverified", "superseded": False,
+                        "pending_groups": len(self.state.snapshot())}
             snapshot = self.state.snapshot()
             todo_snapshot = self.state.task_event_snapshot()
             history_snapshot = self.state.history_event_snapshot()
@@ -805,6 +816,8 @@ class CatchupCoordinator:
             if not force and current_time < self.retry_not_before:
                 return {"status": "DEFERRED", "reason": "worker_backoff", "superseded": False,
                         "pending_groups": len(snapshot)}
+            raw_result = None
+            _atomic_write_json(worker_guard, {"version": 1, "state": "running"})
             try:
                 raw_result = self.runner()
             except Exception as exc:
@@ -820,9 +833,13 @@ class CatchupCoordinator:
                 isinstance(raw_result, dict)
                 and raw_result.get("history_replay_complete") is True
             )
-            if result_status == "COMPLETED" and history_pending and not history_replay_complete:
-                result_status = "REVIEW"
-                result_code = "history_replay_unverified"
+            result_status, result_code = validate_replay_completion(
+                result_status, result_code, history_pending, history_replay_complete,
+            )
+            worker_safely_finished = isinstance(raw_result, dict) and (
+                result_status in {"COMPLETED", "SKIPPED", "IDLE", "DEFERRED"}
+                or (result_status == "REVIEW" and result_code == "history_not_complete_or_valid")
+            )
             if result_status == "COMPLETED":
                 self.state.acknowledge(snapshot)
                 self.state.acknowledge_task_events(todo_snapshot)
@@ -855,6 +872,8 @@ class CatchupCoordinator:
             safe_reason = ""
             if re.fullmatch(r"[A-Za-z0-9_]{1,80}", result_code):
                 safe_reason = result_code
+            if worker_safely_finished:
+                worker_guard.unlink()
             return {
                 "status": result_status,
                 "reason": safe_reason,
@@ -869,7 +888,7 @@ class CatchupCoordinator:
         for _ in range(max(1, int(max_passes))):
             result = self.run_once(force=force)
             results.append(result)
-            if not result["superseded"]:
+            if result["status"] != "COMPLETED" or not result["superseded"]:
                 break
             force = True
         return results
@@ -885,6 +904,8 @@ def run_worker_subprocess(argv: list[str], *, timeout: float = 1800.0,
         return {"status": "REVIEW", "reason": "worker_start_failed_" + type(exc).__name__}
     deadline = time.monotonic() + timeout
     cancelled = False
+    stdout = None
+    finished = False
     while True:
         if cancel_event is not None and cancel_event.is_set():
             cancelled = True
@@ -894,16 +915,29 @@ def run_worker_subprocess(argv: list[str], *, timeout: float = 1800.0,
             break
         try:
             stdout, _stderr = process.communicate(timeout=min(0.25, remaining))
+            finished = True
             break
         except subprocess.TimeoutExpired:
             continue
-    if process.poll() is None:
+    if not finished:
         try:
             os.killpg(process.pid, signal.SIGTERM)
-        except OSError:
-            process.terminate()
-        # Drain both pipes and let the worker and its bounded children exit cleanly.
-        process.communicate()
+        except ProcessLookupError:
+            pass
+        try:
+            process.communicate(timeout=5.0)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(process.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                process.communicate(timeout=5.0)
+            except subprocess.TimeoutExpired:
+                for pipe in (process.stdout, process.stderr):
+                    if pipe is not None:
+                        pipe.close()
+                return {"status": "REVIEW", "reason": "worker_cleanup_unverified"}
         return {"status": "REVIEW", "reason": "worker_cancelled" if cancelled else "worker_timeout"}
     try:
         payload = json.loads(stdout or "")
@@ -916,7 +950,7 @@ def run_worker_subprocess(argv: list[str], *, timeout: float = 1800.0,
     result = {key: payload[key] for key in allowed if key in payload}
     if "history_replay_complete" in result and not isinstance(result["history_replay_complete"], bool):
         result.pop("history_replay_complete", None)
-    if process.returncode != 0 and result.get("status") == "COMPLETED":
+    if process.returncode != 0 and result.get("status") != "REVIEW":
         result["status"] = "REVIEW"
         result["reason"] = "worker_exit_status_nonzero"
     return result
@@ -925,36 +959,48 @@ def run_worker_subprocess(argv: list[str], *, timeout: float = 1800.0,
 def run_daily_recovery(*, state: AtomicPendingState, scope_loader: Callable[[], Iterable[str]],
                        coordinator: CatchupCoordinator, force: bool = False,
                        recovery_date: date | None = None) -> dict[str, Any]:
-    """Force at most one configured catchup per Shanghai day; failed work stays pending."""
+    """Record successful recovery separately from attempts with uncertain effects."""
     group_ids = _validate_group_ids(scope_loader())
     run_date = recovery_date or datetime.now(CHINA_TZ).date()
+    today = run_date.isoformat()
     recovery_lock = state.state_dir / "daily-recovery.lock"
     recovery_record = state.state_dir / "daily-recovery.json"
     with _file_lock(recovery_lock):
-        payload = _read_json_file(recovery_record, {"version": 1, "last_run_date": ""})
-        if payload.get("version") != 1 or not isinstance(payload.get("last_run_date"), str):
+        payload = _read_json_file(recovery_record, {"version": 2, "date": "", "state": ""})
+        if payload.get("version") == 1 and isinstance(payload.get("last_run_date"), str):
+            old_date = payload["last_run_date"]
+            payload = {"version": 2, "date": old_date, "state": "uncertain" if old_date == today else ""}
+        if (payload.get("version") != 2 or not isinstance(payload.get("date"), str)
+                or payload.get("state") not in {"", "running", "complete", "retry_safe", "uncertain"}):
             raise StateError("daily_recovery_state_invalid")
-        if not force and payload.get("last_run_date") == run_date.isoformat():
-            return {
-                "status": "SKIPPED",
-                "reason": "daily_recovery_already_run",
-                "recovery_date": run_date.isoformat(),
-                "pending_groups": len(state.snapshot()),
-            }
-        state.retain_scope(group_ids)
+        if not force and payload["state"] in {"running", "uncertain"}:
+            return {"status": "REVIEW", "reason": "daily_recovery_outcome_unverified", "recovery_date": today,
+                    "pending_groups": len(state.snapshot())}
+        if not force and payload["date"] == today and payload["state"] == "complete":
+            return {"status": "SKIPPED", "reason": "daily_recovery_already_run", "recovery_date": today,
+                    "pending_groups": len(state.snapshot())}
         state.force_pending(group_ids)
-        _atomic_write_json(recovery_record, {
-            "version": 1,
-            "last_run_date": run_date.isoformat(),
-        })
-    results = coordinator.run_burst()
-    if results:
-        return {**results[-1], "recovery_date": run_date.isoformat()}
-    return {"status": "IDLE", "pending_groups": len(state.snapshot()), "recovery_date": run_date.isoformat()}
+        _atomic_write_json(recovery_record, {"version": 2, "date": today, "state": "running"})
+        results = coordinator.run_burst()
+        result = results[-1] if results else {"status": "IDLE", "pending_groups": len(state.snapshot())}
+        if ((result.get("status") == "COMPLETED" and not result.get("superseded"))
+                or (result.get("status") == "SKIPPED" and result.get("reason") == "calendar_gate_closed")):
+            final_state = "complete"
+        elif (len(results) == 1 and result.get("status") == "REVIEW"
+              and result.get("reason") == "history_not_complete_or_valid"):
+            # Business processing has not started; parity observation may have been updated.
+            final_state = "retry_safe"
+        else:
+            final_state = "uncertain"
+        if result.get("status") == "SKIPPED" and result.get("reason") == "outside_execution_window":
+            final_state = "retry_safe"
+            result = {**result, "status": "REVIEW", "reason": "daily_recovery_window_missed"}
+        _atomic_write_json(recovery_record, {"version": 2, "date": today, "state": final_state})
+        return {**result, "recovery_date": today}
 
 
 def _argument_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Daily history recovery; history stays in event_worker.py")
+    parser = argparse.ArgumentParser(description="Daily history recovery; history stays in the scan runtime")
     parser.add_argument("--state-dir", required=True, help="private durable state directory")
     parser.add_argument("--recover-once", action="store_true", help="perform one daily recovery catchup")
     parser.add_argument("--force-recovery", action="store_true", help="explicitly rerun today's recovery")
@@ -975,7 +1021,7 @@ def _argument_parser() -> argparse.ArgumentParser:
 
 
 def _worker_argv(args: argparse.Namespace, pending_event_state_dir: str | Path | None = None) -> list[str]:
-    script = Path(__file__).resolve().with_name("event_worker.py")
+    script = Path(__file__).resolve().with_name("event_scan_runtime.py")
     argv = [sys.executable, str(script), "--once", "--summary-only", "--mode", args.mode]
     for flag, enabled in (
         ("--write-ledger", args.write_ledger), ("--allow-external-writes", args.allow_external_writes),
@@ -1064,7 +1110,7 @@ def main(argv: list[str] | None = None) -> int:
         safe_log({"status": str(safe.get("status") or "UNKNOWN"),
                   "reason": str(safe.get("reason") or ""),
                   "pending_groups": len(state.snapshot())})
-        return 2 if safe.get("status") in {"REVIEW", "UNKNOWN"} else 0
+        return 0 if safe.get("status") in {"COMPLETED", "SKIPPED"} else 2
 
 
 

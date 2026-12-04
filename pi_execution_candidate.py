@@ -1,11 +1,15 @@
 """Isolated adapter from a saved Pi verdict to DingTodo's existing execution methods."""
 from datetime import datetime
-from hashlib import sha256
 import re
 
-from live_runner import CHINA_TZ
-from pi_scan_judge import source_view
-from routing import _hash_key, assemble_faithful_title, normalize_text, parse_due_datetime
+from live_runner import CHINA_TZ, calendar_gate
+from department_deadline import DeadlineBlocked, department_deadline
+from pi_scan_judge import confirmed_workgroup_members, source_view
+from routing import assemble_faithful_title, parse_due_datetime
+from pi_task_identity import pi_business_key
+from pi_create_execution import duplicate_gate, claim_create, confirmed_claim_gate, submit_readback_status
+from pi_create_state import already_started, verified_external
+from pi_evidence_contract import deadline_evidence, valid_core_span
 
 
 def _read_one(processor, where, values):
@@ -21,9 +25,24 @@ def _read_one(processor, where, values):
         connection.close()
 
 
+def mentions_confirmed_member(audience, text, members):
+    if not valid_core_span(audience, text):
+        return False
+    token = r'@[\u4e00-\u9fff]{2,8}(?:\([\u4e00-\u9fff]{2,8}\))?'
+    if not re.fullmatch(token + r'(?:[ \t、，,]+' + token + r')*', audience):
+        return False
+    for match in re.finditer(r'@([\u4e00-\u9fff]{2,8})(?:\(([\u4e00-\u9fff]{2,8})\))?', audience):
+        name, label = match.groups()
+        if name in members and label in (None, name) and re.search(
+            r'(?<!@)' + re.escape(match[0]) + r'(?![\w(（])', text
+        ):
+            return True
+    return False
+
+
 def process_pi_event(processor, event, judge):
     prior = _read_one(processor, 'source', (event['conversation_id'], event['message_id']))
-    if prior and prior['status'] in {'CLAIMED', 'EXTERNAL_CREATED'}:
+    if already_started(prior):
         return {'action_id': prior['id'], 'status': prior['status'],
                 'reconciliation_required': bool(prior['last_error']) or prior['status'] == 'CLAIMED'}
     try:
@@ -37,10 +56,7 @@ def process_pi_event(processor, event, judge):
     if decision not in ('CREATE', 'LINK'):
         return apply_saved_verdict(processor, event, verdict, review_reason='pi_business_review')
     text = source_view(event)
-    value = processor.runtime_config.get('pi_confirmed_dispatchers', {}).get(event.get('sender_id'))
-    approved = (isinstance(value, dict) and value.get('name') == event.get('sender')
-                and value.get('role') == 'materials_dispatch_clerk'
-                and event.get('context_status') == 'complete' and not event.get('thread_context_status') == 'partial'
+    approved = (event.get('context_status') == 'complete' and not event.get('thread_context_status') == 'partial'
                 and processor.writer_extension_supported)
     live_cutoff = processor.runtime_config.get('pi_live_cutoff')
     if approved and live_cutoff is not None:
@@ -48,37 +64,65 @@ def process_pi_event(processor, event, judge):
         sent = sent.replace(tzinfo=CHINA_TZ) if sent.tzinfo is None else sent
         approved = sent >= live_cutoff
     title = due = business_key = None
+    vague_deadline_date = None
+    blocked_reason = None
+    now = processor.runtime_config.get('pi_clock', lambda: datetime.now(CHINA_TZ))
     cited = verdict.get('evidence')
     if approved and text and isinstance(cited, dict) and set(cited) == {'audience', 'object', 'action', 'deadline'}:
         audience, obj, action, deadline = (cited[k] for k in ('audience', 'object', 'action', 'deadline'))
-        spans_valid = all(isinstance(s, str) and 0 < len(s.strip()) <= 100 and s in text
-                          for s in (audience, obj, action))
+        spans_valid = all(valid_core_span(s, text) for s in (audience, obj, action))
+        # The current writer binds the task to the configured owner only.
+        owner_name = str(processor.self_user.get('name') or '')
+        owner_audience = bool(owner_name and audience in (owner_name, '@' + owner_name,
+            '@' + owner_name + '(' + owner_name + ')'))
+        group_audience = audience in ('铁炉西工班', '铁炉西班组', '各工班', '各工班长', '各班组', '各班组长')
+        member_audience = mentions_confirmed_member(audience, text, confirmed_workgroup_members())
+        spans_valid = spans_valid and (owner_audience or group_audience or member_audience)
         deadline_valid = deadline is None or (isinstance(deadline, str) and 0 < len(deadline) <= 60 and deadline in text)
-        scope_valid = spans_valid and any(x in audience for x in (
-            '各工班', '各位工班长', '各班组', '所有工班', '铁炉西工班', '[角色点名：工班长]'))
-        scope_valid = scope_valid or (spans_valid and bool(re.fullmatch(r'各[^。；\n]{1,16}(?:和|及|、)班组', audience)))
-        if scope_valid and deadline_valid:
+        if spans_valid and deadline_valid:
             stamp = datetime.fromisoformat(event['create_time'])
             stamp = stamp.replace(tzinfo=CHINA_TZ) if stamp.tzinfo is None else stamp.astimezone(CHINA_TZ)
             title = assemble_faithful_title(obj, action)
             if deadline is not None:
                 # A time for a distinct action must not become this task's due time.
-                same_clause = any(action in clause and deadline in clause for clause in re.split(r'[。；;\n]', text))
-                if same_clause:
+                clauses, explicit_limit, explicit_clock = deadline_evidence(text, audience, obj, action, deadline)
+                resolved = None
+                if clauses and explicit_limit:
+                    try:
+                        resolved = department_deadline(deadline, stamp, now(), processor.runtime_config,
+                                                       calendar_gate=calendar_gate)
+                    except DeadlineBlocked as exc:
+                        blocked_reason = str(exc)
+                if blocked_reason:
+                    title = None
+                elif resolved is not None:
+                    _, due = resolved
+                elif clauses and explicit_limit and explicit_clock:
                     _, due = parse_due_datetime(deadline, stamp.date())
-                if due is None:
+                elif clauses and explicit_limit and not explicit_clock:
+                    vague_deadline_date, _ = parse_due_datetime(deadline, stamp.date())
+                    suffix = '（' + deadline + '）'
+                    title = title[:80-len(suffix)] + suffix if vague_deadline_date else None
+                else:
+                    title = None
+                if explicit_clock and due is None:
                     title = None
             if title:
-                business_key = _hash_key('|'.join((normalize_text(title), str(processor.self_user.get('name', '')),
-                    (due or '')[:10], '', stamp.date().isoformat(), normalize_text(text))))
-    now = processor.runtime_config.get('pi_clock', lambda: datetime.now(CHINA_TZ))
+                business_key = pi_business_key(title, str(processor.self_user.get('name', '')),
+                    due, stamp.date().isoformat(), text)
+    if blocked_reason:
+        # Calendar denial may combine holidays and technical ambiguity.
+        reason = 'pi_business_review' if blocked_reason in ('deadline_expired', 'deadline_nonworkday') else blocked_reason
+        return apply_saved_verdict(processor, event, {'decision': 'REVIEW'}, review_reason=reason)
     if live_cutoff is not None and due is not None and datetime.fromisoformat(due) <= now():
+        approved = False
+    if vague_deadline_date is not None and vague_deadline_date <= now().astimezone(CHINA_TZ).date().isoformat():
         approved = False
     target = None
     ref = verdict.get('link_ref')
     if decision == 'LINK' and isinstance(ref, str) and re.fullmatch(r'[1-9][0-9]{0,17}', ref):
         row = _read_one(processor, 'action', (int(ref),))
-        if row and row['status'] == 'EXTERNAL_CREATED' and row['external_task_id'] and not row['last_error']:
+        if verified_external(row):
             target = {'action_id': row['id'], 'task_id': row['external_task_id'], 'business_key': row['business_key']}
     return apply_saved_verdict(processor, event, verdict, title=title, due_iso=due,
                                business_key=business_key, owner_verified=approved, verified_target=target,
@@ -87,7 +131,7 @@ def process_pi_event(processor, event, judge):
 
 def apply_saved_verdict(processor, event, verdict, *, title=None, due_iso=None,
                         business_key=None, owner_verified=False, verified_target=None, prior_review=None,
-                        review_reason='pi_saved_verdict'):
+                        review_reason='pi_saved_verdict', telegram_update_id=None):
     """Trusted replay supplies source-bound title, deadline, and authorization, not the model."""
     from routing import build_source_comment
 
@@ -129,60 +173,14 @@ def apply_saved_verdict(processor, event, verdict, *, title=None, due_iso=None,
                 raise RuntimeError('pi_link_not_verified_in_ledger')
         return ledger
 
-    try:
-        duplicate = processor._find_existing_business_todo(event, plan)
-    except (RuntimeError, OSError, ValueError):
-        return processor._write_ledger(event, {'decision': 'REVIEW', 'reason': 'pi_dedup_unavailable'})
-    if duplicate:
-        return processor._write_ledger(event, {'decision': 'REVIEW', 'reason': 'pi_duplicate_needs_binding'})
-    if prior_review is not None:
-        from polardb_work_writer.writer import InvalidWriteRequest, WriteError
-        try:
-            claim = processor.writer.execute({
-                'operation': 'claim_pi_review_create', 'action_id': prior_review['id'],
-                'conversation_id': event['conversation_id'], 'message_id': event['message_id'],
-                'expected_updated_at': prior_review['updated_at'],
-                'expected_business_key': prior_review['business_key'],
-                'source_sha256': sha256(event['text'].encode('utf-8')).hexdigest(),
-                'pi_evidence': {'title': title, 'due_iso': due_iso, 'business_key': business_key,
-                                'executor_id': owner['user_id'], 'source_spans': verdict.get('evidence')},
-            })
-        except (WriteError, ValueError, OSError) as exc:
-            return {'action_id': prior_review['id'], 'status': 'REVIEW', 'reason': 'pi_takeover_not_confirmed',
-                    'error': str(exc) if isinstance(exc, (WriteError, InvalidWriteRequest)) else type(exc).__name__}
-        ledger = {**claim, 'created': claim.get('committed') is True}
-    else:
-        ledger = processor._write_ledger(event, plan)
-    action_id = ledger.get('action_id')
-    if (ledger.get('ok') is not True or ledger.get('committed') is not True
-            or ledger.get('created') is not True or not action_id or ledger.get('duplicate_of_action_id')
-            or ledger.get('row', {}).get('status') != 'CLAIMED'):
-        if ledger.get('row', {}).get('last_error') in ('create_write_started', 'create_outcome_unknown', 'create_readback_unverified'):
-            return {**ledger, 'reconciliation_required': True}
+    refusal = duplicate_gate(processor, event, plan)
+    if refusal is not None:
+        return refusal.result
+    early, ledger = claim_create(processor, event, plan, verdict, title, due_iso, business_key,
+                                 owner, prior_review, telegram_update_id)
+    if early:
         return ledger
-    linked_id = None
-
-    def link(task):
-        nonlocal linked_id
-        processor._persist_created_task(ledger, task)
-        linked_id = task
-
-    try:
-        task_id = processor._write_external(
-            event, plan, action_id=action_id, claim_acquired=True, test_only=False,
-            on_created=link,
-            on_comment_state=lambda state: processor._persist_action_status(
-                action_id, 'EXTERNAL_CREATED', state, require_confirmed=True),
-        )
-    except (RuntimeError, OSError, ValueError) as exc:
-        # Preserve the durable claim. A retry must reconcile, never submit again.
-        task_id = getattr(exc, 'task_id', None)
-        if not isinstance(task_id, str) or not re.fullmatch(r'[\w-]{1,100}', task_id):
-            task_id = None
-        status = 'EXTERNAL_CREATED' if linked_id else 'CLAIMED'
-        marker = 'create_readback_unverified' if linked_id else 'create_outcome_unknown'
-        processor._persist_action_status(action_id, status, marker,
-                                         external_task_id=linked_id or task_id, require_confirmed=True)
-        return {'action_id': action_id, 'status': status, 'reconciliation_required': True}
-    processor._persist_action_status(action_id, 'EXTERNAL_CREATED', None, require_confirmed=True)
-    return {'action_id': action_id, 'task_id': task_id, 'status': 'EXTERNAL_CREATED'}
+    confirmed, result = confirmed_claim_gate(ledger)
+    if not confirmed:
+        return result
+    return submit_readback_status(processor, event, plan, ledger, result)
