@@ -1,0 +1,17 @@
+[Unit]
+Description=DingTodo direct readonly incremental suggestions
+
+[Service]
+Type=oneshot
+StateDirectory=dingtodo-direct-readonly
+StateDirectoryMode=0700
+UMask=0077
+WorkingDirectory=/opt/example-work
+Environment=HOME=/home/example
+Environment=PATH=/usr/local/bin:/usr/bin:/bin
+EnvironmentFile=/etc/example-work.env
+UnsetEnvironment=WORK_WRITER_DB_HOST WORK_WRITER_DB_PORT WORK_WRITER_DB_USER WORK_WRITER_DB_PASSWORD WORK_WRITER_DB_DATABASE WORK_WRITER_ALLOW_LOCAL
+TimeoutStartSec=600
+NoNewPrivileges=true
+ExecCondition=/bin/sh -c 'for u in dingtodo-history-resident.service dingtodo-daily-recovery.service dingtodo-daily-recovery.timer; do s=$$(/usr/bin/systemctl show --property=ActiveState --value "$$u") || exit 1; [ "$$s" = inactive ] || exit 1; done'
+ExecStart=/usr/bin/python3 -I -B /opt/example-work/integrations/direct_readonly.py

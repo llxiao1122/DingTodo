@@ -1,0 +1,9 @@
+[Unit]
+Description=Run DingTodo auto-create every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+Unit=dingtodo-autocreate-candidate.service
+
+[Install]
+WantedBy=timers.target

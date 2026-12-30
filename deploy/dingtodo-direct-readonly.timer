@@ -1,0 +1,9 @@
+[Unit]
+Description=Run DingTodo direct readonly every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+Unit=dingtodo-direct-readonly.service
+
+[Install]
+WantedBy=timers.target
